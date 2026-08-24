@@ -35,7 +35,7 @@ export default function TiptapEditor({ content, onChange }: TiptapEditorProps) {
     if (editor && content) {
       if (editor.getHTML() !== content) {
         setTimeout(() => {
-          editor.commands.setContent(content, false);
+          editor.commands.setContent(content, { emitUpdate: false });
         }, 0);
       }
     }

@@ -112,5 +112,5 @@ async def generate_proposal(
             supabase_client=db_client,
             user_id=user_id
         ),
-        media_type="text/plain"
+        media_type="application/x-ndjson"
     )

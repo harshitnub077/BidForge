@@ -1,79 +1,221 @@
+"""
+Synchronous AI helpers.
+
+Generation runs on Groq. Groq exposes no embeddings endpoint, so embeddings run on
+Gemini's `text-embedding-004`, which is natively 768-dimensional and therefore
+matches `documents.embedding vector(768)` in the schema without truncation.
+
+When no embedding provider is configured this returns an empty list rather than a
+zero vector. A zero vector is not a neutral value -- it has undefined cosine
+similarity against everything, so `match_documents` returns arbitrary rows and the
+proposal gets built on irrelevant context. An empty list makes callers skip
+retrieval, which is the honest behaviour.
+"""
+
+from __future__ import annotations
+
 import json
+import re
+import time
+from typing import Optional
+
 from core.config import settings
 from groq import Groq
 
+GENERATION_MODEL = "openai/gpt-oss-120b"
+EMBEDDING_MODEL = "text-embedding-004"
+EMBEDDING_DIMS = 768
+MAX_EMBED_CHARS = 8_000
+
+
 class AILayer:
-    def __init__(self):
-        self.client = None
+    def __init__(self) -> None:
+        self.client: Optional[Groq] = None
         if settings.GROQ_API_KEY:
             self.client = Groq(api_key=settings.GROQ_API_KEY)
         else:
             print("WARNING: GROQ_API_KEY not set. AI generation will be mocked.")
 
+        self._embed_client = None
+        self._embed_broken = False
+        if not settings.GEMINI_API_KEY:
+            print("WARNING: GEMINI_API_KEY not set. Semantic search will be disabled.")
+
+    # ── Embeddings ───────────────────────────────────────────────────────────
+
+    def _get_embed_client(self):
+        if self._embed_client is not None or self._embed_broken:
+            return self._embed_client
+        if not settings.GEMINI_API_KEY:
+            self._embed_broken = True
+            return None
+        try:
+            from google import genai
+
+            self._embed_client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        except Exception as exc:
+            print(f"Embedding client unavailable ({type(exc).__name__}). Semantic search disabled.")
+            self._embed_broken = True
+        return self._embed_client
+
+    def embeddings_available(self) -> bool:
+        return self._get_embed_client() is not None
+
+    def generate_embeddings(self, texts: list[str]) -> list[list[float]]:
+        """Embed a batch of texts. Returns [] for the whole batch on failure.
+
+        Batching matters: the ingestion path used to sleep four seconds between
+        single-chunk calls to stay under the rate limit, which made a 60-chunk
+        document take four minutes.
+        """
+        client = self._get_embed_client()
+        payload = [(t or "")[:MAX_EMBED_CHARS] for t in texts if (t or "").strip()]
+        if not client or not payload:
+            return []
+
+        try:
+            response = client.models.embed_content(model=EMBEDDING_MODEL, contents=payload)
+            vectors = [list(e.values) for e in (response.embeddings or [])]
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                print("Embedding quota exhausted. Skipping semantic indexing for this batch.")
+            else:
+                print(f"Embedding error: {type(exc).__name__}: {exc}")
+            return []
+
+        # A dimension mismatch would be silently accepted by Postgres only to fail
+        # at query time, so reject it here where the cause is still obvious.
+        good = [v for v in vectors if len(v) == EMBEDDING_DIMS]
+        if len(good) != len(vectors):
+            print(f"Discarded {len(vectors) - len(good)} embeddings with unexpected dimensions.")
+        return good
+
+    def generate_embedding(self, text: str) -> list[float]:
+        """Embed a single text. Returns [] when embeddings are unavailable."""
+        vectors = self.generate_embeddings([text])
+        return vectors[0] if vectors else []
+
+    # ── Generation ───────────────────────────────────────────────────────────
+
     def generate_text(self, prompt: str, system: str = "", org_id: str = "") -> str:
         if not self.client:
             return f"[Mock Output] No GROQ_API_KEY set. Org: {org_id}"
-        
+
+        last_error = ""
         for attempt in range(3):
             try:
                 response = self.client.chat.completions.create(
-                    model="openai/gpt-oss-120b",
+                    model=GENERATION_MODEL,
                     messages=[
-                        {"role": "system", "content": system or "You are ProposalAI, an elite B2B proposal writer."},
-                        {"role": "user", "content": prompt}
+                        {
+                            "role": "system",
+                            "content": system
+                            or "You are BidForge, an expert B2B proposal writer. Be specific and never invent facts.",
+                        },
+                        {"role": "user", "content": prompt},
                     ],
                     temperature=0.7,
                     max_tokens=2048,
                 )
-                return response.choices[0].message.content
-            except Exception as e:
-                if ("503" in str(e)) and attempt < 2:
-                    import time
-                    time.sleep(5)
+                return response.choices[0].message.content or ""
+            except Exception as exc:
+                last_error = str(exc)
+                # Quota exhaustion will not clear in five seconds; sleeping here is
+                # what used to hang the request until the client timed out.
+                if "429" in last_error or "RESOURCE_EXHAUSTED" in last_error:
+                    return "Error: the AI provider's rate limit is exhausted. Try again shortly."
+                if "503" in last_error and attempt < 2:
+                    time.sleep(2**attempt)
                     continue
-                # Fail fast on quota exhaustion
-                return f"Error during AI generation (Quota Exhausted): {str(e)}"
+                break
+        return f"Error during AI generation: {last_error}"
 
-    def generate_embedding(self, text: str) -> list[float]:
-        # Groq doesn't natively expose embeddings in this environment yet, so we return a mock embedding
-        return [0.0] * 768
+    # ── Structured extraction ────────────────────────────────────────────────
 
-    def extract_rfp_metadata(self, text: str) -> dict:
+    def extract_rfp_metadata(self, document_text: str) -> dict:
+        """Pull bid metadata out of an uploaded RFP.
+
+        Inference is clearly separated from extraction: fields the document does
+        not state come back under `inferred` so the UI can mark them as
+        suggestions rather than presenting a guessed budget as the client's.
+        """
         if not self.client:
             return {}
-        
-        for attempt in range(3):
+
+        prompt = f"""Analyse this RFP and return a strict JSON object.
+
+Extract what the document actually says. Where it says nothing, make a
+professional recommendation instead and list that field name in "inferred".
+
+Keys:
+- client_name: the organisation requesting the proposal
+- industry: their sector
+- rfp_title: the title or subject
+- deal_size: the stated budget. If absent, estimate a realistic range from scope.
+- pain_points: comma-separated core challenges
+- compliance_reqs: comma-separated compliance and security requirements. If none
+  are stated, recommend the standard certifications for their sector.
+- differentiators: three specific capabilities worth leading with, given the pain points
+- case_studies: one or two types of past work that would prove competence here.
+  Describe the type of engagement -- never invent a customer name.
+- inferred: array of the key names above whose value you recommended rather than extracted
+
+RFP text:
+{document_text[:60_000]}"""
+
+        try:
+            response = self.client.chat.completions.create(
+                model=GENERATION_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                response_format={"type": "json_object"},
+            )
+            raw = (response.choices[0].message.content or "").strip()
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                print("Extraction quota exhausted. Failing fast to keep the upload responsive.")
+            else:
+                print(f"Extraction error: {type(exc).__name__}: {exc}")
+            return {}
+
+        parsed = self._loose_json(raw)
+        if not parsed:
+            print("Extraction returned unparseable JSON.")
+            return {}
+
+        # Normalise: the frontend expects strings, not lists.
+        for key, value in list(parsed.items()):
+            if key == "inferred":
+                continue
+            if isinstance(value, list):
+                parsed[key] = ", ".join(str(v) for v in value)
+            elif value is None:
+                parsed[key] = ""
+            elif not isinstance(value, str):
+                parsed[key] = str(value)
+        if not isinstance(parsed.get("inferred"), list):
+            parsed["inferred"] = []
+        return parsed
+
+    @staticmethod
+    def _loose_json(raw: str) -> Optional[dict]:
+        if not raw:
+            return None
+        text = re.sub(r"^```(?:json)?\s*", "", raw.strip())
+        text = re.sub(r"\s*```$", "", text)
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            pass
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
             try:
-                prompt = f"""You are an elite B2B sales strategist and proposal manager. Deeply analyze the following RFP (Request for Proposal) text.
-Extract metadata and formulate a highly persuasive, professional sales strategy by returning a strict JSON object with these exact keys. You MUST NOT leave any field blank. If the text does not explicitly state a requirement, use your expert industry knowledge to infer and recommend the best professional response.
+                parsed = json.loads(text[start : end + 1])
+                return parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                return None
+        return None
 
-- client_name (string): Name of the client requesting the proposal. (Infer from context if not explicitly stated).
-- industry (string): The client's industry based on the RFP's context.
-- rfp_title (string): The title or main subject of the RFP.
-- deal_size (string): Extract the budget if mentioned. If not, estimate a realistic enterprise deal size (e.g., "$250,000 - $500,000") based on the project scope.
-- pain_points (string): A comma-separated list of the core pain points or challenges the client is facing.
-- compliance_reqs (string): A comma-separated list of strict compliance/security requirements (e.g., SOC 2, HIPAA, ISO 27001). If none are listed, recommend the standard compliance certifications for their industry.
-- differentiators (string): Based on their pain points, recommend 3 specific, highly professional technical or business differentiators our company should highlight to win this contract.
-- case_studies (string): Recommend 1-2 specific types of past successes or case studies (e.g., "Migrated GlobalBank to AWS with 0 downtime in 3 months") that would best prove our competence for this specific RFP.
-
-Text to analyze:
-{text}"""
-                response = self.client.chat.completions.create(
-                    model="openai/gpt-oss-120b",
-                    messages=[
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.4,
-                    response_format={"type": "json_object"}
-                )
-                text = response.choices[0].message.content.strip()
-                return json.loads(text)
-            except Exception as e:
-                # If we hit a 429 quota limit, do NOT sleep and hang the upload. Just fail fast.
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    print(f"Extraction error (Quota Exhausted). Failing fast to prevent upload hang.")
-                    return {}
-                print(f"Extraction error: {e}")
-                return {}
 
 ai_service = AILayer()
