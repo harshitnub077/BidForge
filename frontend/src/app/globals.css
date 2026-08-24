@@ -219,107 +219,294 @@ html, body {
   }
 }
 
-/* Corporate Document Prose Typography */
+/* ═══════════════════════════════════════════
+   PREMIUM PROPOSAL CANVAS — DOCUMENT PROSE
+   ═══════════════════════════════════════════ */
 .doc-prose {
-  color: #d4d4d8;
-  font-size: 13.5px;
-  line-height: 1.65;
+  color: #c4c4cc;
+  font-size: 14px;
+  line-height: 1.75;
   font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
 }
 
+/* ── Headings ── */
 .doc-prose h1 {
-  font-size: 20px;
-  font-weight: 700;
+  font-size: 22px;
+  font-weight: 800;
   color: #ffffff;
-  margin-top: 24px;
-  margin-bottom: 12px;
-  letter-spacing: -0.02em;
+  margin-top: 36px;
+  margin-bottom: 6px;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  background: linear-gradient(135deg, #ffffff 0%, #a1a1aa 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
 }
 
 .doc-prose h2 {
-  font-size: 16px;
-  font-weight: 600;
-  color: #ffffff;
-  margin-top: 20px;
-  margin-bottom: 10px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid #27272a;
-  letter-spacing: -0.015em;
+  font-size: 13px;
+  font-weight: 700;
+  color: #71717a;
+  margin-top: 32px;
+  margin-bottom: 16px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.doc-prose h2::before {
+  content: '';
+  display: inline-block;
+  width: 3px;
+  height: 14px;
+  background: linear-gradient(180deg, #10b981, #059669);
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.doc-prose h2::after {
+  content: '';
+  display: block;
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, #27272a, transparent);
 }
 
 .doc-prose h3 {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-  color: #f4f4f5;
-  margin-top: 14px;
-  margin-bottom: 6px;
+  color: #e4e4e7;
+  margin-top: 20px;
+  margin-bottom: 8px;
+  letter-spacing: -0.01em;
 }
 
+/* ── Body Text ── */
 .doc-prose p {
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   color: #a1a1aa;
+  line-height: 1.8;
 }
 
 .doc-prose strong {
-  color: #ffffff;
+  color: #f4f4f5;
   font-weight: 600;
 }
 
+.doc-prose em {
+  color: #d4d4d8;
+  font-style: italic;
+}
+
+/* ── Horizontal Rules ── */
+.doc-prose hr {
+  border: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, #27272a 20%, #27272a 80%, transparent);
+  margin: 28px 0;
+}
+
+/* ── Lists ── */
 .doc-prose ul {
-  list-style-type: disc;
-  padding-left: 20px;
-  margin-bottom: 14px;
+  list-style: none;
+  padding-left: 0;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .doc-prose li {
-  margin-bottom: 4px;
   color: #a1a1aa;
+  padding-left: 20px;
+  position: relative;
+  line-height: 1.7;
 }
 
-.doc-prose hr {
-  border: 0;
-  border-top: 1px solid #27272a;
+.doc-prose li::before {
+  content: '›';
+  position: absolute;
+  left: 0;
+  color: #10b981;
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.doc-prose li strong {
+  color: #ffffff;
+}
+
+.doc-prose ol {
+  list-style: none;
+  counter-reset: ol-counter;
+  padding-left: 0;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.doc-prose ol li {
+  counter-increment: ol-counter;
+  padding-left: 28px;
+}
+
+.doc-prose ol li::before {
+  content: counter(ol-counter);
+  position: absolute;
+  left: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #10b981;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  top: 3px;
+}
+
+/* ── Blockquotes (for [!IMPORTANT] alerts) ── */
+.doc-prose blockquote {
+  position: relative;
   margin: 20px 0;
-}
-
-/* Structured Corporate Markdown Tables */
-.doc-prose table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 14px 0;
-  font-size: 12px;
-  border: 1px solid #27272a;
-  border-radius: 6px;
+  padding: 14px 18px;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.06) 0%, rgba(16, 185, 129, 0.02) 100%);
+  border: 1px solid rgba(16, 185, 129, 0.2);
+  border-left: 3px solid #10b981;
+  border-radius: 0 8px 8px 0;
   overflow: hidden;
 }
 
+.doc-prose blockquote::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, #10b981, transparent);
+  opacity: 0.4;
+}
+
+.doc-prose blockquote p {
+  margin-bottom: 4px;
+  color: #a7f3d0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.doc-prose blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.doc-prose blockquote strong {
+  color: #6ee7b7;
+}
+
+/* ── Tables ── */
+.doc-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 20px 0;
+  font-size: 12.5px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255,255,255,0.07);
+  box-shadow: 0 4px 24px rgba(0,0,0,0.4);
+}
+
 .doc-prose th {
-  background-color: #18181b;
-  color: #ffffff;
+  background: linear-gradient(180deg, #1c1c20 0%, #18181b 100%);
+  color: #71717a;
   text-align: left;
-  padding: 8px 12px;
-  font-weight: 600;
-  border-bottom: 1px solid #27272a;
-  border-right: 1px solid #27272a;
+  padding: 10px 14px;
+  font-weight: 700;
   font-family: var(--font-mono);
   text-transform: uppercase;
-  font-size: 10px;
-  letter-spacing: 0.05em;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  border-bottom: 1px solid rgba(255,255,255,0.07);
+  border-right: 1px solid rgba(255,255,255,0.04);
+}
+
+.doc-prose th:last-child {
+  border-right: none;
 }
 
 .doc-prose td {
-  padding: 8px 12px;
-  border-bottom: 1px solid #1f1f23;
-  border-right: 1px solid #1f1f23;
-  color: #d4d4d8;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.04);
+  border-right: 1px solid rgba(255,255,255,0.03);
+  color: #c4c4cc;
+  vertical-align: top;
+  line-height: 1.6;
+}
+
+.doc-prose td:last-child {
+  border-right: none;
 }
 
 .doc-prose tr:last-child td {
   border-bottom: none;
 }
 
-.doc-prose tr:nth-child(even) td {
-  background-color: rgba(255, 255, 255, 0.015);
+.doc-prose tr:nth-child(odd) td {
+  background-color: rgba(255, 255, 255, 0.012);
+}
+
+.doc-prose tr:hover td {
+  background-color: rgba(255, 255, 255, 0.025);
+  transition: background-color 0.15s;
+}
+
+/* ── Mermaid Diagram Wrapper ── */
+.mermaid-node {
+  margin: 24px 0;
+}
+
+.mermaid-node svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* ── Streaming Cursor ── */
+.streaming-cursor::after {
+  content: '▋';
+  display: inline-block;
+  color: #10b981;
+  animation: blink-cursor 0.7s step-end infinite;
+  margin-left: 2px;
+  font-size: 13px;
+  vertical-align: middle;
+}
+
+@keyframes blink-cursor {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* ── Win Score Badge ── */
+.win-score-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 100px;
+  background: linear-gradient(135deg, rgba(16,185,129,0.15), rgba(5,150,105,0.1));
+  border: 1px solid rgba(16,185,129,0.3);
+  color: #6ee7b7;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
 }
 
 /* Shimmer Loading */

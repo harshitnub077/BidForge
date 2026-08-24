@@ -27,20 +27,43 @@ import TiptapEditor from "@/components/TiptapEditor";
 
 // ── Markdown to HTML helper ──────────────────────────────────────────────────
 function renderMarkdown(text: string): string {
-  const lines = text.split('\n');
+  // Pre-process mermaid blocks
+  const mermaidBlocks: string[] = [];
+  const processedText = text.replace(/```mermaid\n([\s\S]*?)```/g, (match, code) => {
+    mermaidBlocks.push(code.trim());
+    return `__MERMAID_BLOCK_${mermaidBlocks.length - 1}__`;
+  });
+
+  const lines = processedText.split('\n');
   const html: string[] = [];
   let inTable = false;
   let inList = false;
+  let inOList = false;
+  let inBlockquote = false;
   let isFirstTableRow = true;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+
+    if (line.startsWith('__MERMAID_BLOCK_')) {
+      if (inList) { html.push('</ul>'); inList = false; }
+      if (inBlockquote) { html.push('</blockquote>'); inBlockquote = false; }
+      const match = line.match(/__MERMAID_BLOCK_(\d+)__/);
+      if (match) {
+        const index = parseInt(match[1], 10);
+        const code = mermaidBlocks[index];
+        const escapedCode = code.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        html.push(`<div data-type="mermaid" data-code="${escapedCode}"></div>`);
+      }
+      continue;
+    }
 
     if (/^\|[\s\-:|]+\|$/.test(line)) continue;
 
     if (/^\|(.+)\|$/.test(line)) {
       if (!inTable) { html.push('<table>'); inTable = true; isFirstTableRow = true; }
       if (inList) { html.push('</ul>'); inList = false; }
+      if (inBlockquote) { html.push('</blockquote>'); inBlockquote = false; }
       const cells = line.split('|').slice(1, -1);
       const tag = isFirstTableRow ? 'th' : 'td';
       const row = cells.map(c => `<${tag}>${c.trim()}</${tag}>`).join('');
@@ -51,33 +74,54 @@ function renderMarkdown(text: string): string {
       html.push('</table>'); inTable = false;
     }
 
+    if (/^> (.*)$/.test(line)) {
+      if (!inBlockquote) { html.push('<blockquote>'); inBlockquote = true; }
+      if (inList) { html.push('</ul>'); inList = false; }
+      const content = line.replace(/^> ?/, '');
+      html.push(`<p>${applyInline(content)}</p>`);
+      continue;
+    } else if (inBlockquote) {
+      html.push('</blockquote>'); inBlockquote = false;
+    }
+
     if (/^### (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h3>${line.slice(4)}</h3>`); continue; }
     if (/^## (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h2>${line.slice(3)}</h2>`); continue; }
     if (/^# (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h1>${line.slice(2)}</h1>`); continue; }
 
-    if (/^---+$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push('<hr>'); continue; }
+    if (/^---+$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } if (inOList) { html.push('</ol>'); inOList = false; } html.push('<hr>'); continue; }
 
     if (/^[-*] (.+)$/.test(line)) {
+      if (inOList) { html.push('</ol>'); inOList = false; }
       if (!inList) { html.push('<ul>'); inList = true; }
       const content = line.replace(/^[-*] /, '');
       html.push(`<li>${applyInline(content)}</li>`);
       continue;
-    } else if (inList && line.trim() === '') {
-      html.push('</ul>'); inList = false; continue;
+    }
+
+    if (/^\d+\. (.+)$/.test(line)) {
+      if (inList) { html.push('</ul>'); inList = false; }
+      if (!inOList) { html.push('<ol>'); inOList = true; }
+      const content = line.replace(/^\d+\. /, '');
+      html.push(`<li>${applyInline(content)}</li>`);
+      continue;
     }
 
     if (line.trim() === '') continue;
 
     if (inList) { html.push('</ul>'); inList = false; }
+    if (inOList) { html.push('</ol>'); inOList = false; }
     html.push(`<p>${applyInline(line)}</p>`);
   }
   if (inTable) html.push('</table>');
   if (inList) html.push('</ul>');
+  if (inOList) html.push('</ol>');
+  if (inBlockquote) html.push('</blockquote>');
   return html.join('\n');
 }
 
 function applyInline(text: string): string {
   return text
+    .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.07);padding:1px 5px;border-radius:4px;font-family:monospace;font-size:12px;">$1</code>')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.+?)\*/g, '<em>$1</em>');
 }
@@ -87,9 +131,10 @@ interface UploadDropzoneProps {
   onUpload: (file: File) => Promise<void>;
   status: "idle" | "uploading" | "success";
   uploadedFileName?: string;
+  pollMessage?: string;
 }
 
-function UploadDropzone({ onUpload, status, uploadedFileName }: UploadDropzoneProps) {
+function UploadDropzone({ onUpload, status, uploadedFileName, pollMessage }: UploadDropzoneProps) {
   const [isDragging, setIsDragging] = useState(false);
 
   const handleDrop = async (e: React.DragEvent) => {
@@ -170,11 +215,11 @@ function UploadDropzone({ onUpload, status, uploadedFileName }: UploadDropzonePr
                 className="h-full bg-white rounded-full" 
                 initial={{ width: "0%" }}
                 animate={{ width: "100%" }}
-                transition={{ duration: 2, ease: "easeInOut" }}
+                transition={{ duration: 10, ease: "linear" }}
               />
             </div>
-            <span className="font-mono text-[10px] text-zinc-400 uppercase tracking-wider">
-              Parsing & Vectorizing Requirements...
+            <span className="font-mono text-[10px] text-emerald-400 uppercase tracking-wider text-center h-4">
+              {pollMessage || "Parsing & Vectorizing Requirements..."}
             </span>
           </motion.div>
         )}
@@ -229,6 +274,7 @@ export default function Home() {
   const [uploading, setUploading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [uploadDone, setUploadDone] = useState(false);
+  const [, setPollMessage] = useState("");
   const [uploadedFileName, setUploadedFileName] = useState("");
   const [genElapsed, setGenElapsed] = useState(0);
   const genTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -239,10 +285,19 @@ export default function Home() {
     requires_human_review: boolean;
   } | null>(null);
   
+  // Streaming refs — content accumulates here without touching React state
+  const streamContentRef = useRef<string>("");
+  const streamDomRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const finalScoreRef = useRef<number>(0.85);
+  
   const [editedContentHtml, setEditedContentHtml] = useState<string | null>(null);
   const [editedContentText, setEditedContentText] = useState<string | null>(null);
   const [extractedMeta, setExtractedMeta] = useState<Record<string, string> | null>(null);
   const [autofilling, setAutofilling] = useState(false);
+
+  // Render HTML directly
+  const renderedHtml = proposalData?.content ? renderMarkdown(proposalData.content) : "";
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -314,7 +369,9 @@ export default function Home() {
   const handleUpload = async (fileToUpload: File) => {
     if (!session) return;
     setUploading(true);
+    setUploadDone(false);
     setUploadedFileName(fileToUpload.name);
+    setPollMessage("Uploading to server...");
     const form = new FormData();
     form.append("file", fileToUpload);
     form.append("org_id", orgId || "default-org");
@@ -325,27 +382,65 @@ export default function Home() {
         headers: { "Authorization": `Bearer ${session.access_token}` },
         body: form,
       });
-      if (res.ok) { 
-        setUploadDone(true);
+      
+      if (res.ok) {
         const data = await res.json();
-        if (data.extracted_metadata && Object.keys(data.extracted_metadata).length > 0) {
-          setExtractedMeta(data.extracted_metadata);
-          toast.success("RFP parsed: key requirements extracted");
+        if (data.status === "processing") {
+          const documentId = data.document_id;
+          
+          // Start Polling
+          const pollInterval = setInterval(async () => {
+            try {
+              const statusRes = await fetch(`http://localhost:8000/rfp/status/${documentId}`, {
+                headers: { "Authorization": `Bearer ${session.access_token}` },
+              });
+              if (statusRes.ok) {
+                const job = await statusRes.json();
+                
+                if (job.status === "parsing") {
+                    setPollMessage("AI is reading and parsing document...");
+                } else if (job.status === "extracting_metadata") {
+                    setPollMessage("Extracting key requirements...");
+                } else if (job.status === "ready") {
+                    clearInterval(pollInterval);
+                    setUploading(false);
+                    setUploadDone(true);
+                    setPollMessage("");
+                    if (job.metadata && Object.keys(job.metadata).length > 0) {
+                      setExtractedMeta(job.metadata);
+                      toast.success("RFP parsed: key requirements extracted");
+                    } else {
+                      setExtractedMeta(null);
+                      toast.info("RFP uploaded successfully");
+                    }
+                } else if (job.status === "error") {
+                    clearInterval(pollInterval);
+                    setUploading(false);
+                    setUploadDone(false);
+                    setPollMessage("");
+                    toast.error(`Processing failed: ${job.error}`);
+                }
+              }
+            } catch {
+              // Ignore network errors during polling to avoid crashing
+            }
+          }, 2000);
+          
         } else {
-          setExtractedMeta(null);
-          toast.info("RFP uploaded successfully");
+            // Fallback for immediate response (if backend changes)
+            setUploading(false);
+            setUploadDone(true);
         }
       } else {
         const errorText = await res.text();
-        console.error("Upload failed:", res.status, errorText);
         toast.error(`Document upload failed: ${errorText}`);
+        setUploading(false);
         setUploadDone(false);
       }
     } catch {
       toast.error("Cannot reach backend server on port 8000.");
-      setUploadDone(false);
-    } finally {
       setUploading(false);
+      setUploadDone(false);
     }
   };
 
@@ -363,10 +458,24 @@ export default function Home() {
     if (formData.deal_size) score += 0.02;
     if (extractedMeta) score += 0.03;
     const finalScore = Math.min(0.98, score);
+    finalScoreRef.current = finalScore;
 
+    // Reset stream state — show empty canvas immediately 
+    streamContentRef.current = "";
     setProposalData({ content: "", confidence_score: finalScore, requires_human_review: false });
     setGenElapsed(0);
     genTimerRef.current = setInterval(() => setGenElapsed(prev => prev + 1), 1000);
+
+    // Start rAF loop — writes directly to the DOM, bypassing React entirely
+    let rafRunning = true;
+    const flushToDom = () => {
+      if (!rafRunning) return;
+      if (streamDomRef.current) {
+        streamDomRef.current.innerHTML = renderMarkdown(streamContentRef.current);
+      }
+      rafRef.current = requestAnimationFrame(flushToDom);
+    };
+    rafRef.current = requestAnimationFrame(flushToDom);
 
     try {
       const res = await fetch("http://localhost:8000/proposal/generate", {
@@ -386,25 +495,27 @@ export default function Home() {
       
       const reader = res.body?.getReader();
       const decoder = new TextDecoder();
-      let content = "";
       
       if (reader) {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
-          
-          const chunkText = decoder.decode(value, { stream: true });
-          
-          if (chunkText.includes("<CLEAR>")) {
-             const parts = chunkText.split("<CLEAR>");
-             content = parts[parts.length - 1]; // Keep only what comes after CLEAR
-          } else {
-             content += chunkText;
+          if (value) {
+            const chunkText = decoder.decode(value, { stream: true });
+            if (chunkText.includes("<CLEAR>")) {
+              streamContentRef.current = chunkText.split("<CLEAR>").pop() ?? "";
+            } else {
+              streamContentRef.current += chunkText;
+            }
           }
-          
-          setProposalData({ content, confidence_score: finalScore, requires_human_review: false });
+          if (done) break;
         }
       }
+
+      // Stop rAF, do ONE final React state commit with the completed content
+      rafRunning = false;
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      const finalContent = streamContentRef.current;
+      setProposalData({ content: finalContent, confidence_score: finalScore, requires_human_review: false });
       toast.success("Executive proposal synthesized");
     } catch (error) {
       console.error(error);
@@ -426,6 +537,7 @@ export default function Home() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [generating, formData.client_name, formData.rfp_title]);
 
   const uploadStatus = uploading ? "uploading" : (uploadDone ? "success" : "idle");
@@ -505,21 +617,19 @@ export default function Home() {
                 </p>
               </div>
               <div className="flex items-center gap-4">
-                {uploadDone && (
                   <button 
                     onClick={applyAutofill} 
-                    disabled={autofilling || !extractedMeta}
-                    title={!extractedMeta ? "AI Quota Exceeded during upload. Please wait 1 min and re-upload to use Auto-Fill." : "Extract strategic parameters from the uploaded RFP"}
+                    disabled={autofilling || !extractedMeta || !uploadDone}
+                    title={!uploadDone ? "Upload an RFP to enable Auto-Fill." : !extractedMeta ? "AI Quota Exceeded during upload. Please wait 1 min and re-upload to use Auto-Fill." : "Extract strategic parameters from the uploaded RFP"}
                     className={`px-3 py-1.5 rounded-md border text-[11px] font-medium transition-colors inline-flex items-center gap-1.5 shadow-sm ${
-                      !extractedMeta 
+                      (!extractedMeta || !uploadDone)
                         ? "bg-[#1f1f22] border-[#27272a] text-[#52525b] cursor-not-allowed" 
                         : "bg-[#18181b] hover:bg-[#222226] border-[#27272a] text-zinc-200 cursor-pointer"
                     }`}
                   >
                     <Wand2 size={12} className={autofilling ? "animate-spin" : ""} />
-                    <span>{!extractedMeta ? "Auto-Fill (Quota Exceeded)" : autofilling ? "Applying..." : "Auto-Fill Matrix"}</span>
+                    <span>{!uploadDone ? "Auto-Fill Matrix" : !extractedMeta ? "Auto-Fill (Quota Exceeded)" : autofilling ? "Applying..." : "Auto-Fill Matrix"}</span>
                   </button>
-                )}
                 <span className="text-[10px] font-mono text-zinc-500 uppercase tracking-wider">Step 02</span>
               </div>
             </div>
@@ -758,7 +868,7 @@ export default function Home() {
                   disabled={!proposalData}
                   onClick={async () => {
                     const { generateDocx } = await import("@/lib/doc_generation");
-                    generateDocx(editedContentHtml || renderMarkdown(proposalData!.content), `${formData.client_name || "Executive"}_Proposal.docx`, orgId || "");
+                    generateDocx(editedContentHtml || renderedHtml, `${formData.client_name || "Executive"}_Proposal.docx`, orgId || "");
                     toast.success("Exported Word document (.docx)");
                   }}
                   className="px-3 py-1.5 rounded-md bg-[#18181b] hover:bg-[#222226] border border-[#27272a] text-zinc-200 font-medium text-xs transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-30"
@@ -819,13 +929,21 @@ export default function Home() {
             <div className="flex-1 overflow-y-auto p-6 md:p-8 relative bg-[#09090b]">
               {proposalData ? (
                 <div id="proposal-output-render" className="max-w-[780px] mx-auto min-h-full doc-prose relative z-10 w-full">
-                  <TiptapEditor 
-                    content={renderMarkdown(proposalData.content)} 
-                    onChange={(html, text) => {
-                      setEditedContentHtml(html);
-                      setEditedContentText(text);
-                    }}
+                  {/* During generation: raw div driven by rAF — zero React re-renders */}
+                  <div 
+                    ref={streamDomRef}
+                    className={`focus:outline-none w-full max-w-none text-zinc-300 min-h-[420px] ${generating ? "streaming-cursor block" : "hidden"}`}
                   />
+                  {/* After generation: Tiptap takes over with memoized HTML */}
+                  {!generating && (
+                    <TiptapEditor 
+                      content={renderedHtml} 
+                      onChange={(html, text) => {
+                        setEditedContentHtml(html);
+                        setEditedContentText(text);
+                      }}
+                    />
+                  )}
                 </div>
               ) : (
                 <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">

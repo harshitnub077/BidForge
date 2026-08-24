@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { 
-  Users, 
+   
   Briefcase, 
   Building2, 
   ArrowUpRight, 

@@ -1,32 +1,31 @@
-from google import genai
-from google.genai import types
 import json
 from core.config import settings
+from groq import Groq
 
 class AILayer:
     def __init__(self):
         self.client = None
-        if settings.GEMINI_API_KEY:
-            self.client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        if settings.GROQ_API_KEY:
+            self.client = Groq(api_key=settings.GROQ_API_KEY)
         else:
-            print("WARNING: GEMINI_API_KEY not set. AI generation will be mocked.")
+            print("WARNING: GROQ_API_KEY not set. AI generation will be mocked.")
 
     def generate_text(self, prompt: str, system: str = "", org_id: str = "") -> str:
         if not self.client:
-            return f"[Mock Output] No GEMINI_API_KEY set. Org: {org_id}"
-        import time
+            return f"[Mock Output] No GROQ_API_KEY set. Org: {org_id}"
+        
         for attempt in range(3):
             try:
-                config = types.GenerateContentConfig(
-                    system_instruction=system or "You are ProposalAI, an elite B2B proposal writer.",
+                response = self.client.chat.completions.create(
+                    model="openai/gpt-oss-120b",
+                    messages=[
+                        {"role": "system", "content": system or "You are ProposalAI, an elite B2B proposal writer."},
+                        {"role": "user", "content": prompt}
+                    ],
                     temperature=0.7,
+                    max_tokens=2048,
                 )
-                response = self.client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt,
-                    config=config,
-                )
-                return response.text
+                return response.choices[0].message.content
             except Exception as e:
                 if ("503" in str(e)) and attempt < 2:
                     import time
@@ -36,24 +35,13 @@ class AILayer:
                 return f"Error during AI generation (Quota Exhausted): {str(e)}"
 
     def generate_embedding(self, text: str) -> list[float]:
-        if not self.client:
-            return [0.0] * 768
-        try:
-            config = types.EmbedContentConfig(output_dimensionality=768)
-            result = self.client.models.embed_content(
-                model="gemini-embedding-2",
-                contents=text,
-                config=config,
-            )
-            return result.embeddings[0].values
-        except Exception as e:
-            print(f"Embedding error: {e}")
-            return [0.0] * 768
+        # Groq doesn't natively expose embeddings in this environment yet, so we return a mock embedding
+        return [0.0] * 768
 
     def extract_rfp_metadata(self, text: str) -> dict:
         if not self.client:
             return {}
-        import time
+        
         for attempt in range(3):
             try:
                 prompt = f"""You are an elite B2B sales strategist and proposal manager. Deeply analyze the following RFP (Request for Proposal) text.
@@ -70,23 +58,16 @@ Extract metadata and formulate a highly persuasive, professional sales strategy 
 
 Text to analyze:
 {text}"""
-                config = types.GenerateContentConfig(
+                response = self.client.chat.completions.create(
+                    model="openai/gpt-oss-120b",
+                    messages=[
+                        {"role": "user", "content": prompt}
+                    ],
                     temperature=0.4,
-                    response_mime_type="application/json",
+                    response_format={"type": "json_object"}
                 )
-                response = self.client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=prompt,
-                    config=config,
-                )
-                text = response.text.strip()
-                if text.startswith("```json"):
-                    text = text[7:]
-                elif text.startswith("```"):
-                    text = text[3:]
-                if text.endswith("```"):
-                    text = text[:-3]
-                return json.loads(text.strip())
+                text = response.choices[0].message.content.strip()
+                return json.loads(text)
             except Exception as e:
                 # If we hit a 429 quota limit, do NOT sleep and hang the upload. Just fail fast.
                 if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):

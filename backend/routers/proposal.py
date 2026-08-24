@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+from typing import Any
 from core.auth import get_current_user
 from core.config import settings
 from services.vector_db import vector_db
@@ -17,15 +18,23 @@ class ProposalRequest(BaseModel):
     industry: str
     rfp_title: str
     org_name: str
-    differentiators: str = ""
-    case_studies: str = ""
-    deal_size: str = ""
-    pain_points: str = ""
-    compliance_reqs: str = ""
-    contact_name: str = ""
-    contact_email: str = ""
-    contact_phone: str = ""
-    proposal_date: str = ""
+    differentiators: Any = ""
+    case_studies: Any = ""
+    deal_size: Any = ""
+    pain_points: Any = ""
+    compliance_reqs: Any = ""
+    contact_name: Any = ""
+    contact_email: Any = ""
+    contact_phone: Any = ""
+    proposal_date: Any = ""
+
+    @field_validator('*', mode='before')
+    def force_string(cls, v):
+        if isinstance(v, list):
+            return ", ".join([str(item) for item in v])
+        if v is None:
+            return ""
+        return str(v)
 
 @router.post("/generate")
 async def generate_proposal(

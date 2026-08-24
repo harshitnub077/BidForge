@@ -3,6 +3,7 @@
 import { useEditor, EditorContent } from '@tiptap/react';
 import { BubbleMenu } from '@tiptap/react/menus';
 import StarterKit from '@tiptap/starter-kit';
+import MermaidExtension from './extensions/MermaidExtension';
 import { Sparkles, Wand2, RefreshCw, Bold, Italic } from 'lucide-react';
 import { toast } from 'sonner';
 import { useEffect } from 'react';
@@ -14,8 +15,10 @@ interface TiptapEditorProps {
 
 export default function TiptapEditor({ content, onChange }: TiptapEditorProps) {
   const editor = useEditor({
+    immediatelyRender: false,
     extensions: [
       StarterKit,
+      MermaidExtension,
     ],
     content,
     editorProps: {
@@ -31,7 +34,9 @@ export default function TiptapEditor({ content, onChange }: TiptapEditorProps) {
   useEffect(() => {
     if (editor && content) {
       if (editor.getHTML() !== content) {
-        editor.commands.setContent(content);
+        setTimeout(() => {
+          editor.commands.setContent(content, false);
+        }, 0);
       }
     }
   }, [content, editor]);
