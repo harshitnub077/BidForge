@@ -24,6 +24,9 @@ jobs:
         run: npm run lint
       - name: Build frontend
         run: npm run build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: "https://dummy.supabase.co"
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: "dummy-key"
 
   backend:
     runs-on: ubuntu-latest
