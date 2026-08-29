@@ -1,8 +1,14 @@
 venv/
+.venv/
+backend/venv/
+backend/.venv/
 __pycache__/
 *.pyc
 .env
+.env.*
 .env.local
 node_modules/
+frontend/node_modules/
 .next/
+frontend/.next/
 .DS_Store

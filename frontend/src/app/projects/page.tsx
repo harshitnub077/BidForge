@@ -1,401 +1,548 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { supabase } from "@/lib/supabase";
-import { 
-   
-  FileText, 
-  Search, 
-  LayoutGrid, 
-  List, 
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import {
+  AlertTriangle,
+  Ban,
+  Calendar,
+  CheckCircle2,
+  Eye,
+  FileText,
+  Loader2,
+  PenLine,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Trophy,
   X,
-  Copy,
-  Plus
 } from "lucide-react";
-import { Session } from "@supabase/supabase-js";
-import { motion, AnimatePresence } from "framer-motion";
-import { toast } from "sonner";
 import Link from "next/link";
+import { toast } from "sonner";
+import { supabase } from "@/lib/supabase";
+import { ApiError, apiJson } from "@/lib/api";
+import { markdownToHtml } from "@/lib/markdown";
 
-interface Proposal {
+/** The list projection from `GET /dashboard/projects` — no document body. */
+interface ProjectSummary {
   id: string;
-  rfp_source: string;
+  rfp_source: string | null;
   status: string;
-  generated_at: string;
-  content_json: { 
-    client_name?: string;
-    industry?: string;
-    deal_size?: string;
-    rfp_title?: string;
+  generated_at: string | null;
+  client_name: string | null;
+  industry: string | null;
+  rfp_title: string | null;
+  deal_size: string | null;
+}
+
+/** `GET /dashboard/projects/{id}` — the full row, `content_json` included. */
+interface ProjectDetail extends ProjectSummary {
+  content_json: {
     markdown?: string;
-  };
-  generated_content?: string;
+    client_name?: string;
+    rfp_title?: string;
+    warnings?: string[];
+  } | null;
+}
+
+type StatusKey = "draft" | "review" | "submitted" | "won" | "lost";
+
+const STATUS_META: Record<
+  StatusKey,
+  { label: string; className: string; icon: React.ReactNode }
+> = {
+  draft: {
+    label: "Draft",
+    className: "border-zinc-600/30 bg-zinc-500/10 text-zinc-300",
+    icon: <PenLine size={11} />,
+  },
+  review: {
+    label: "In review",
+    className: "border-amber-500/25 bg-amber-500/10 text-amber-300",
+    icon: <Eye size={11} />,
+  },
+  submitted: {
+    label: "Submitted",
+    className: "border-sky-500/25 bg-sky-500/10 text-sky-300",
+    icon: <Send size={11} />,
+  },
+  won: {
+    label: "Won",
+    className: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
+    icon: <Trophy size={11} />,
+  },
+  lost: {
+    label: "Lost",
+    className: "border-rose-500/25 bg-rose-500/10 text-rose-300",
+    icon: <Ban size={11} />,
+  },
+};
+
+/** `sent` is a legacy value the old CHECK allowed; show it as Submitted. */
+function statusKey(raw: string | null | undefined): StatusKey {
+  const value = (raw || "draft").toLowerCase();
+  if (value === "sent") return "submitted";
+  return (value in STATUS_META ? value : "draft") as StatusKey;
+}
+
+const FILTERS: Array<{ key: "all" | StatusKey; label: string }> = [
+  { key: "all", label: "All" },
+  { key: "draft", label: "Draft" },
+  { key: "review", label: "In review" },
+  { key: "submitted", label: "Submitted" },
+  { key: "won", label: "Won" },
+  { key: "lost", label: "Lost" },
+];
+
+function formatDate(iso: string | null): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
 export default function ProjectsPage() {
   const [session, setSession] = useState<Session | null>(null);
-  const [proposals, setProposals] = useState<Proposal[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [viewMode, setViewMode] = useState<"table" | "grid">("table");
-  const [selectedProposal, setSelectedProposal] = useState<Proposal | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<"all" | StatusKey>("all");
+  const [pendingId, setPendingId] = useState<string | null>(null);
+
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-    });
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
   }, []);
 
-  useEffect(() => {
-    if (session) {
-      fetch("http://localhost:8000/dashboard/projects", {
-        headers: { "Authorization": `Bearer ${session.access_token}` }
-      })
-      .then(res => res.json())
-      .then(data => {
-        setProposals(Array.isArray(data) ? data : []);
-        setLoading(false);
-      })
-      .catch(err => {
-        console.error(err);
-        setLoading(false);
+  const load = useCallback(async () => {
+    if (!session) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await apiJson<ProjectSummary[]>("/dashboard/projects", {
+        token: session.access_token,
       });
+      setProjects(Array.isArray(data) ? data : []);
+    } catch (caught) {
+      setError(
+        caught instanceof ApiError
+          ? caught.message
+          : "Could not reach the API. Is the backend running on port 8000?",
+      );
+      setProjects([]);
+    } finally {
+      setLoading(false);
     }
   }, [session]);
 
-  const updateStatus = async (proposalId: string, newStatus: string) => {
+  useEffect(() => {
     if (!session) return;
-    setProposals(prev => prev.map(p => p.id === proposalId ? { ...p, status: newStatus } : p));
-    toast.success(`Proposal status updated to ${newStatus.toUpperCase()}`);
-    
-    try {
-      await fetch(`http://localhost:8000/dashboard/projects/${proposalId}/status`, {
-        method: "PATCH",
-        headers: { 
-          "Authorization": `Bearer ${session.access_token}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ status: newStatus })
+    let active = true;
+    apiJson<ProjectSummary[]>("/dashboard/projects", {
+      token: session.access_token,
+    })
+      .then((data) => {
+        if (active) setProjects(Array.isArray(data) ? data : []);
+      })
+      .catch((caught) => {
+        if (!active) return;
+        setError(
+          caught instanceof ApiError
+            ? caught.message
+            : "Could not reach the API. Is the backend running on port 8000?",
+        );
+        setProjects([]);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
-    } catch (err) {
-      console.error("Failed to update status:", err);
-      toast.error("Failed to sync status change with server");
+    return () => {
+      active = false;
+    };
+  }, [session]);
+
+  /**
+   * Move a proposal through the pipeline.
+   *
+   * Optimistic, but it rolls back. The previous version fired `toast.success`
+   * *before* the request and never reverted, so a rejected status change — and
+   * every change to Submitted was rejected by the CHECK constraint — looked like
+   * it had worked until the page was reloaded.
+   *
+   * Only the one row is reverted, not a snapshot of the whole list: two quick
+   * changes in a row would otherwise let the second failure undo the first
+   * success.
+   */
+  const updateStatus = useCallback(
+    async (id: string, next: StatusKey, previous: StatusKey) => {
+      if (!session) return;
+      setPendingId(id);
+      setProjects((current) =>
+        current.map((project) => (project.id === id ? { ...project, status: next } : project)),
+      );
+
+      try {
+        await apiJson(`/dashboard/projects/${id}/status`, {
+          method: "PATCH",
+          token: session.access_token,
+          body: { status: next },
+        });
+        toast.success(`Marked as ${STATUS_META[next].label.toLowerCase()}`);
+      } catch (caught) {
+        setProjects((current) =>
+          current.map((project) =>
+            project.id === id ? { ...project, status: previous } : project,
+          ),
+        );
+        toast.error(
+          caught instanceof ApiError ? caught.message : "Could not save that status change.",
+        );
+      } finally {
+        setPendingId(null);
+      }
+    },
+    [session],
+  );
+
+  const openDetail = useCallback(
+    async (id: string) => {
+      if (!session) return;
+      setOpenId(id);
+      setDetail(null);
+      setDetailError(null);
+      try {
+        setDetail(
+          await apiJson<ProjectDetail>(`/dashboard/projects/${id}`, {
+            token: session.access_token,
+          }),
+        );
+      } catch (caught) {
+        setDetailError(
+          caught instanceof ApiError ? caught.message : "Could not load that proposal.",
+        );
+      }
+    },
+    [session],
+  );
+
+  // Escape closes the viewer, which is the shortcut anyone expects from a modal.
+  useEffect(() => {
+    if (!openId) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpenId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openId]);
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return projects.filter((project) => {
+      if (filter !== "all" && statusKey(project.status) !== filter) return false;
+      if (!needle) return true;
+      return [project.client_name, project.rfp_title, project.rfp_source, project.industry]
+        .filter(Boolean)
+        .some((field) => String(field).toLowerCase().includes(needle));
+    });
+  }, [projects, query, filter]);
+
+  const counts = useMemo(() => {
+    const tally: Record<string, number> = { all: projects.length };
+    for (const project of projects) {
+      const key = statusKey(project.status);
+      tally[key] = (tally[key] ?? 0) + 1;
     }
-  };
+    return tally;
+  }, [projects]);
 
-  const filteredProposals = proposals.filter(p => {
-    const matchesSearch = 
-      (p.rfp_source || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (p.content_json?.client_name || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (p.content_json?.industry || "").toLowerCase().includes(searchQuery.toLowerCase());
-    
-    const matchesStatus = statusFilter === "all" || p.status?.toLowerCase() === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
-
-  const totalCount = proposals.length;
-  const wonCount = proposals.filter(p => p.status === "won").length;
-  const winRate = totalCount > 0 ? Math.round((wonCount / totalCount) * 100) : 0;
-  const activeCount = proposals.filter(p => p.status === "submitted" || p.status === "draft").length;
+  const documentHtml = useMemo(() => {
+    const markdown = detail?.content_json?.markdown;
+    return markdown ? markdownToHtml(markdown) : "";
+  }, [detail]);
 
   return (
-    <div className="w-full relative z-10">
-      
-      {/* Header Bar */}
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 mb-6 border-b border-[#27272a] gap-3">
+    <div className="relative z-10 w-full">
+      <header className="mb-6 flex flex-col justify-between gap-3 border-b border-[#27272a] pb-4 sm:flex-row sm:items-center">
         <div>
-          <h1 className="text-xl font-bold text-white tracking-tight">
-            Proposals Repository
-          </h1>
-          <p className="text-xs text-zinc-400 mt-0.5">
-            Audit, track, and inspect enterprise proposals across active sales cycles.
+          <h1 className="text-xl font-bold tracking-tight text-white">Proposal repository</h1>
+          <p className="mt-0.5 text-xs text-zinc-400">
+            Everything you have generated, with the outcome you recorded against it.
           </p>
         </div>
 
-        <Link
-          href="/"
-          className="px-3 py-1.5 rounded-md bg-white text-zinc-950 font-semibold text-xs hover:bg-zinc-200 transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap self-start sm:self-auto"
-        >
-          <Plus size={13} className="stroke-[2.5]" />
-          <span>New Proposal</span>
-        </Link>
-      </header>
-
-      {/* KPI Stats Ribbon */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-        <div className="surface-card p-3.5">
-          <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">Total Bids</span>
-          <span className="text-xl font-bold text-white mt-1 block">{totalCount}</span>
-        </div>
-        <div className="surface-card p-3.5">
-          <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">Win Conversion</span>
-          <span className="text-xl font-bold text-emerald-400 mt-1 block">{winRate}%</span>
-        </div>
-        <div className="surface-card p-3.5">
-          <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">In Pipeline</span>
-          <span className="text-xl font-bold text-sky-400 mt-1 block">{activeCount}</span>
-        </div>
-        <div className="surface-card p-3.5">
-          <span className="text-[10px] font-mono text-zinc-400 uppercase tracking-wider block">Avg Turnaround</span>
-          <span className="text-xl font-bold text-zinc-300 mt-1 block">1.8 days</span>
-        </div>
-      </div>
-
-      {/* Filter Controls Bar */}
-      <div className="surface-card p-2.5 mb-5 flex flex-col md:flex-row items-center justify-between gap-2.5">
-        {/* Search */}
-        <div className="relative w-full md:w-72">
-          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search proposals or clients..."
-            className="w-full bg-[#09090b] border border-[#27272a] rounded pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-500"
-          />
-        </div>
-
-        {/* Status Filters */}
-        <div className="flex items-center gap-1 w-full md:w-auto overflow-x-auto pb-1 md:pb-0">
-          {["all", "draft", "submitted", "won", "lost"].map((status) => (
-            <button
-              key={status}
-              onClick={() => setStatusFilter(status)}
-              className={`px-2.5 py-1 rounded text-xs font-medium uppercase tracking-wider transition-colors cursor-pointer ${
-                statusFilter === status 
-                  ? "bg-white text-zinc-950 font-semibold" 
-                  : "text-zinc-400 hover:text-white hover:bg-[#18181b]"
-              }`}
-            >
-              {status}
-            </button>
-          ))}
-        </div>
-
-        {/* View Switcher */}
-        <div className="hidden sm:flex items-center gap-1 border-l border-[#27272a] pl-2.5">
+        <div className="flex items-center gap-2 self-start sm:self-auto">
           <button
-            onClick={() => setViewMode("table")}
-            className={`p-1.5 rounded text-xs transition-colors ${viewMode === "table" ? "bg-[#18181b] text-white" : "text-zinc-500 hover:text-zinc-300"}`}
-            title="Table View"
+            type="button"
+            onClick={() => void load()}
+            disabled={loading || !session}
+            className="focus-ring inline-flex items-center gap-1.5 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-[#222226] disabled:opacity-40"
           >
-            <List size={13} />
+            <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+            Refresh
           </button>
-          <button
-            onClick={() => setViewMode("grid")}
-            className={`p-1.5 rounded text-xs transition-colors ${viewMode === "grid" ? "bg-[#18181b] text-white" : "text-zinc-500 hover:text-zinc-300"}`}
-            title="Grid View"
+          <Link
+            href="/"
+            className="focus-ring inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-zinc-200"
           >
-            <LayoutGrid size={13} />
-          </button>
-        </div>
-      </div>
-
-      {/* Main Content */}
-      {loading ? (
-        <div className="surface-card p-8 text-center text-xs text-zinc-500">
-          Loading proposals repository...
-        </div>
-      ) : filteredProposals.length === 0 ? (
-        <div className="surface-card rounded-lg p-12 text-center border-dashed border-[#27272a] flex flex-col items-center">
-          <FileText size={24} className="text-zinc-600 mb-2" />
-          <h3 className="text-sm font-semibold text-white mb-1">No Proposals Found</h3>
-          <p className="text-xs text-zinc-400 max-w-sm mb-4">
-            {searchQuery || statusFilter !== "all" 
-              ? "No records match the active filter parameters." 
-              : "Generate an RFP response in the Proposal Studio to populate your repository."}
-          </p>
-          <Link href="/" className="px-3.5 py-1.5 rounded-md bg-white text-zinc-950 font-semibold text-xs hover:bg-zinc-200 transition-colors inline-flex items-center gap-1.5 cursor-pointer">
-            Create Proposal
+            <Plus size={13} className="stroke-[2.5]" />
+            <span>New proposal</span>
           </Link>
         </div>
-      ) : viewMode === "table" ? (
-        /* High-Density Enterprise Table View */
-        <div className="surface-card rounded-lg overflow-hidden border border-[#27272a]">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-[#27272a] bg-[#101014] text-zinc-400 font-mono text-[10px] uppercase tracking-wider">
-                  <th className="py-2.5 px-4 font-semibold">Initiative / RFP Title</th>
-                  <th className="py-2.5 px-4 font-semibold">Client Organization</th>
-                  <th className="py-2.5 px-4 font-semibold">Status</th>
-                  <th className="py-2.5 px-4 font-semibold">Created Date</th>
-                  <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#18181b] text-zinc-300">
-                {filteredProposals.map((p) => (
-                  <tr key={p.id} className="hover:bg-[#151518] transition-colors">
-                    <td className="py-3 px-4 font-medium text-white max-w-xs truncate">
-                      {p.rfp_source || "Enterprise Proposal"}
-                    </td>
-                    <td className="py-3 px-4 text-zinc-300">
-                      {p.content_json?.client_name || "Enterprise Account"}
-                    </td>
-                    <td className="py-3 px-4">
-                      <select
-                        value={p.status || "draft"}
-                        onChange={(e) => updateStatus(p.id, e.target.value)}
-                        className={`text-[10px] font-mono font-medium uppercase tracking-wider px-2 py-0.5 rounded border outline-none cursor-pointer ${
-                          p.status === "won" 
-                            ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400" 
-                            : p.status === "lost" 
-                            ? "bg-rose-500/10 border-rose-500/30 text-rose-400" 
-                            : p.status === "submitted" 
-                            ? "bg-sky-500/10 border-sky-500/30 text-sky-400" 
-                            : "bg-[#18181b] border-[#27272a] text-zinc-400"
-                        }`}
-                      >
-                        <option value="draft" className="bg-[#121215] text-zinc-300">Draft</option>
-                        <option value="submitted" className="bg-[#121215] text-sky-400">Submitted</option>
-                        <option value="won" className="bg-[#121215] text-emerald-400">Won</option>
-                        <option value="lost" className="bg-[#121215] text-rose-400">Lost</option>
-                      </select>
-                    </td>
-                    <td className="py-3 px-4 text-zinc-400 font-mono text-[11px]">
-                      {p.generated_at ? new Date(p.generated_at).toLocaleDateString() : "Recent"}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        onClick={() => setSelectedProposal(p)}
-                        className="text-xs text-zinc-200 hover:text-white font-medium hover:underline cursor-pointer"
-                      >
-                        Inspect
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      </header>
+
+      {error && (
+        <div className="mb-6 flex items-start gap-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.05] p-4">
+          <AlertTriangle size={15} className="mt-px shrink-0 text-amber-400" />
+          <div>
+            <p className="text-xs font-semibold text-amber-300">Repository unavailable</p>
+            <p className="mt-0.5 text-[11px] leading-4 text-zinc-400">{error}</p>
           </div>
-        </div>
-      ) : (
-        /* Grid View */
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-          {filteredProposals.map((p) => (
-            <div
-              key={p.id}
-              className="surface-card p-4 rounded-lg flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-2 mb-2">
-                  <h4 className="font-semibold text-sm text-white truncate">
-                    {p.rfp_source || "Executive Proposal"}
-                  </h4>
-                </div>
-                <p className="text-xs text-zinc-400 mb-3 truncate">
-                  {p.content_json?.client_name || "Enterprise Account"}
-                </p>
-
-                <div className="flex items-center justify-between text-xs pt-2 border-t border-[#27272a]">
-                  <span className="font-mono text-[11px] text-zinc-500">
-                    {p.generated_at ? new Date(p.generated_at).toLocaleDateString() : "Recent"}
-                  </span>
-                  <select
-                    value={p.status || "draft"}
-                    onChange={(e) => updateStatus(p.id, e.target.value)}
-                    className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#18181b] border border-[#27272a] text-zinc-300 outline-none cursor-pointer"
-                  >
-                    <option value="draft" className="bg-[#121215]">Draft</option>
-                    <option value="submitted" className="bg-[#121215]">Submitted</option>
-                    <option value="won" className="bg-[#121215]">Won</option>
-                    <option value="lost" className="bg-[#121215]">Lost</option>
-                  </select>
-                </div>
-              </div>
-
-              <button
-                onClick={() => setSelectedProposal(p)}
-                className="mt-3 w-full px-3 py-1.5 rounded-md bg-[#18181b] hover:bg-[#222226] border border-[#27272a] text-zinc-200 font-medium text-xs transition-colors cursor-pointer"
-              >
-                Inspect Deliverable
-              </button>
-            </div>
-          ))}
         </div>
       )}
 
-      {/* Inspect Modal Slide-over */}
-      <AnimatePresence>
-        {selectedProposal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.97 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.97 }}
-              className="w-full max-w-2xl max-h-[85vh] bg-[#101014] border border-[#27272a] rounded-lg flex flex-col shadow-2xl overflow-hidden"
+      <div className="surface-card mb-5 flex flex-col gap-3 p-2.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="relative w-full lg:w-72">
+          <Search size={13} className="absolute top-1/2 left-3 -translate-y-1/2 text-zinc-500" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search client, RFP or industry…"
+            aria-label="Search proposals"
+            className="focus-ring w-full rounded border border-[#27272a] bg-[#09090b] py-1.5 pr-3 pl-8 text-xs text-white placeholder:text-zinc-500 focus:border-zinc-500 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter by status">
+          {FILTERS.map((option) => (
+            <button
+              key={option.key}
+              type="button"
+              onClick={() => setFilter(option.key)}
+              aria-pressed={filter === option.key}
+              className={`focus-ring rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                filter === option.key
+                  ? "bg-white text-zinc-950"
+                  : "border border-[#27272a] text-zinc-400 hover:bg-[#18181b] hover:text-zinc-200"
+              }`}
             >
-              {/* Modal Header */}
-              <div className="p-4 border-b border-[#27272a] flex items-center justify-between bg-[#141418]">
-                <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {selectedProposal.rfp_source || "Proposal Preview"}
-                  </h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Account: {selectedProposal.content_json?.client_name || "Enterprise"}
+              {option.label}
+              <span className="ml-1.5 font-mono opacity-60">{counts[option.key] ?? 0}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="space-y-2.5">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <div key={index} className="surface-card rounded-lg p-4">
+              <div className="shimmer-line mb-2.5 h-3.5 w-1/3 rounded" />
+              <div className="shimmer-line h-3 w-1/4 rounded" />
+            </div>
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="surface-card flex flex-col items-center rounded-lg border-dashed border-[#27272a] p-12 text-center">
+          <FileText size={24} className="mb-2 text-zinc-600" />
+          <h3 className="mb-1 text-sm font-semibold text-white">
+            {projects.length === 0 ? "No proposals yet" : "Nothing matches those filters"}
+          </h3>
+          <p className="mb-4 max-w-sm text-xs text-zinc-400">
+            {projects.length === 0
+              ? "Generate a proposal in the studio and it will be saved here automatically."
+              : "Clear the search or pick a different status."}
+          </p>
+          {projects.length === 0 && (
+            <Link
+              href="/"
+              className="focus-ring rounded-md bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
+            >
+              Open the studio
+            </Link>
+          )}
+        </div>
+      ) : (
+        <ul className="space-y-2.5">
+          {filtered.map((project) => {
+            const key = statusKey(project.status);
+            const meta = STATUS_META[key];
+            const title =
+              project.client_name || project.rfp_title || project.rfp_source || "Untitled proposal";
+
+            return (
+              <li
+                key={project.id}
+                className="surface-card flex flex-col gap-3 rounded-lg p-4 lg:flex-row lg:items-center lg:justify-between"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="truncate text-sm font-semibold text-white">{title}</h3>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] tracking-wider uppercase ${meta.className}`}
+                    >
+                      {meta.icon}
+                      {meta.label}
+                    </span>
+                  </div>
+                  <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar size={11} />
+                      {formatDate(project.generated_at)}
+                    </span>
+                    {project.rfp_title && project.rfp_title !== title && (
+                      <span className="truncate">{project.rfp_title}</span>
+                    )}
+                    {project.industry && <span className="truncate">{project.industry}</span>}
+                    {project.deal_size && <span className="truncate">{project.deal_size}</span>}
                   </p>
                 </div>
-                <button
-                  onClick={() => setSelectedProposal(null)}
-                  className="p-1 rounded text-zinc-400 hover:text-white hover:bg-[#222226] transition-colors cursor-pointer"
-                  title="Close preview"
-                >
-                  <X size={15} />
-                </button>
-              </div>
 
-              {/* Modal Content */}
-              <div className="p-5 overflow-y-auto flex-1 text-xs text-zinc-300 space-y-4">
-                <div className="p-3 rounded bg-[#09090b] border border-[#27272a] grid grid-cols-2 gap-4 text-xs font-mono">
-                  <div>
-                    <span className="text-[10px] text-zinc-500 uppercase block">Record ID</span>
-                    <span className="text-zinc-300 truncate block">{selectedProposal.id}</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <label className="sr-only" htmlFor={`status-${project.id}`}>
+                    Status for {title}
+                  </label>
+                  <div className="relative">
+                    <select
+                      id={`status-${project.id}`}
+                      value={key}
+                      disabled={pendingId === project.id || !session}
+                      onChange={(event) =>
+                        void updateStatus(project.id, event.target.value as StatusKey, key)
+                      }
+                      className="focus-ring rounded border border-[#27272a] bg-[#09090b] py-1.5 pr-2 pl-2 text-[11px] text-zinc-200 focus:border-zinc-500 focus:outline-none disabled:opacity-40"
+                    >
+                      {(Object.keys(STATUS_META) as StatusKey[]).map((option) => (
+                        <option key={option} value={option}>
+                          {STATUS_META[option].label}
+                        </option>
+                      ))}
+                    </select>
+                    {pendingId === project.id && (
+                      <Loader2
+                        size={12}
+                        aria-hidden
+                        className="absolute top-1/2 -right-4 -translate-y-1/2 animate-spin text-zinc-500"
+                      />
+                    )}
                   </div>
-                  <div>
-                    <span className="text-[10px] text-zinc-500 uppercase block">Stage Status</span>
-                    <span className="font-semibold text-white uppercase">{selectedProposal.status}</span>
-                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void openDetail(project.id)}
+                    className="focus-ring ml-3 inline-flex items-center gap-1.5 rounded-md border border-[#27272a] bg-[#18181b] px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-[#222226]"
+                  >
+                    <Eye size={12} />
+                    Open
+                  </button>
                 </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
-                <div className="doc-prose text-zinc-300">
-                  {selectedProposal.content_json?.markdown ? (
-                    <div className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-zinc-300">
-                      {selectedProposal.content_json.markdown}
-                    </div>
-                  ) : (
-                    <div className="py-8 text-center text-zinc-500">
-                      <FileText size={28} className="mx-auto mb-2 text-zinc-600" />
-                      <p>Strategic proposal deliverable indexed in repository vector database.</p>
+      {openId && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Proposal preview"
+          onClick={() => setOpenId(null)}
+        >
+          <div
+            className="flex h-full max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[#27272a] bg-[#0b0b0d] shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[#27272a] px-5 py-3.5">
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-white">
+                  {detail?.content_json?.client_name ||
+                    detail?.client_name ||
+                    detail?.rfp_title ||
+                    "Proposal"}
+                </h2>
+                <p className="mt-0.5 text-[11px] text-zinc-500">
+                  {detail ? formatDate(detail.generated_at) : "Loading…"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenId(null)}
+                aria-label="Close preview"
+                className="focus-ring rounded p-1 text-zinc-400 transition-colors hover:bg-[#18181b] hover:text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-6 py-5">
+              {detailError ? (
+                <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.05] p-4">
+                  <AlertTriangle size={15} className="mt-px shrink-0 text-amber-400" />
+                  <p className="text-[11px] leading-4 text-zinc-300">{detailError}</p>
+                </div>
+              ) : !detail ? (
+                <div className="space-y-2.5">
+                  {Array.from({ length: 8 }).map((_, index) => (
+                    <div key={index} className="shimmer-line h-3 rounded" style={{ width: `${95 - index * 6}%` }} />
+                  ))}
+                </div>
+              ) : documentHtml ? (
+                <>
+                  {(detail.content_json?.warnings?.length ?? 0) > 0 && (
+                    <div className="mb-5 rounded-lg border border-amber-500/25 bg-amber-500/[0.05] p-3.5">
+                      <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                        <AlertTriangle size={12} />
+                        Flagged at generation
+                      </p>
+                      <ul className="ml-4 list-disc space-y-0.5 text-[11px] leading-4 text-zinc-400">
+                        {detail.content_json?.warnings?.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
-                </div>
-              </div>
+                  {/* Rendered through the same parser as the studio preview. The
+                      previous version dumped the Markdown source into a
+                      whitespace-pre-wrap block, pipes and hashes and all. */}
+                  <div
+                    className="doc-prose"
+                    dangerouslySetInnerHTML={{ __html: documentHtml }}
+                  />
+                </>
+              ) : (
+                <p className="text-xs text-zinc-400">
+                  This record has no document body stored against it.
+                </p>
+              )}
+            </div>
 
-              {/* Modal Footer */}
-              <div className="p-3.5 border-t border-[#27272a] bg-[#141418] flex items-center justify-end gap-2">
-                <button
-                  onClick={() => setSelectedProposal(null)}
-                  className="px-3 py-1.5 rounded-md bg-[#18181b] hover:bg-[#222226] border border-[#27272a] text-zinc-300 font-medium text-xs transition-colors cursor-pointer"
-                >
-                  Close
-                </button>
-                <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(JSON.stringify(selectedProposal, null, 2));
-                    toast.success("Proposal metadata copied");
-                  }}
-                  className="px-3.5 py-1.5 rounded-md bg-white text-zinc-950 font-semibold text-xs hover:bg-zinc-200 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Copy size={12} />
-                  <span>Copy Metadata</span>
-                </button>
-              </div>
-            </motion.div>
+            <div className="flex items-center justify-between gap-3 border-t border-[#27272a] px-5 py-3">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] tracking-wider text-zinc-500 uppercase">
+                <CheckCircle2 size={11} className="text-zinc-600" />
+                Read only
+              </span>
+              <button
+                type="button"
+                onClick={() => setOpenId(null)}
+                className="focus-ring rounded-md border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-[#222226]"
+              >
+                Close
+              </button>
+            </div>
           </div>
-        )}
-      </AnimatePresence>
-
+        </div>
+      )}
     </div>
   );
 }

@@ -6,15 +6,14 @@ import Auth from "@/components/Auth";
 import { Logo } from "@/components/Logo";
 import { Session } from "@supabase/supabase-js";
 import { usePathname, useRouter } from "next/navigation";
-import { 
-  FileEdit, 
-  FolderKanban, 
-  Users, 
-  BarChart3, 
-  LogOut, 
+import {
+  FileEdit,
+  FolderKanban,
+  Users,
+  BarChart3,
+  LogOut,
   Plus,
   ShieldCheck,
-  ChevronDown,
   Menu,
   X
 } from "lucide-react";
@@ -24,9 +23,20 @@ import Lenis from 'lenis';
 import 'lenis/dist/lenis.css';
 import gsap from "gsap";
 
+/**
+ * The organisation the signed-in user belongs to.
+ *
+ * `null` means the lookup has not finished; `{ id: null }` means it finished and
+ * there is no profile row. Those are different situations and the previous
+ * version conflated them — it fell back to `setOrgId(session.user.id)`, putting a
+ * *user* id where an org id belonged, so the app looked initialised while every
+ * org-scoped query silently matched nothing.
+ */
+type OrgState = { id: string | null; name: string } | null;
+
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
-  const [orgId, setOrgId] = useState<string | null>(null);
+  const [org, setOrg] = useState<OrgState>(null);
   const [mounted, setMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -61,23 +71,31 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
   }, [pathname]);
 
-  const fetchOrgId = async (userId: string) => {
+  /**
+   * Read the caller's organisation, name included.
+   *
+   * The embedded select pulls `organizations.name` through the foreign key in one
+   * round trip. Both tables are behind row level security, so this can only ever
+   * return the caller's own org.
+   */
+  const fetchOrg = async (userId: string) => {
     try {
       const { data, error } = await supabase
         .from('profiles')
-        .select('org_id')
+        .select('org_id, organizations(name)')
         .eq('id', userId)
         .maybeSingle();
 
-      if (error) {
-        setOrgId(userId);
-      } else if (data?.org_id) {
-        setOrgId(data.org_id);
-      } else {
-        setOrgId(userId);
+      if (error || !data?.org_id) {
+        setOrg({ id: null, name: "" });
+        return;
       }
+
+      const related = data.organizations as { name?: string } | { name?: string }[] | null;
+      const name = (Array.isArray(related) ? related[0]?.name : related?.name) || "Your workspace";
+      setOrg({ id: data.org_id as string, name });
     } catch {
-      setOrgId(userId);
+      setOrg({ id: null, name: "" });
     }
   };
 
@@ -88,15 +106,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      if (session) fetchOrgId(session.user.id);
+      if (session) fetchOrg(session.user.id);
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setSession(session);
       if (session) {
-        fetchOrgId(session.user.id);
+        fetchOrg(session.user.id);
       } else {
-        setOrgId(null);
+        setOrg(null);
       }
     });
 
@@ -104,7 +122,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, []);
 
   useEffect(() => {
-    if (mounted && session && orgId) {
+    if (mounted && session && org?.id) {
       const ctx = gsap.context(() => {
         gsap.fromTo(".content-anim",
           { opacity: 0, y: 20 },
@@ -118,17 +136,50 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }, containerRef);
       return () => ctx.revert();
     }
-  }, [mounted, session, orgId]);
+  }, [mounted, session, org?.id]);
 
   if (!mounted) return null;
   if (!session) return <Auth />;
 
-  if (!orgId) {
+  if (org === null) {
     return (
       <div className="min-h-screen flex items-center justify-center flex-col gap-4 p-4 bg-[#09090b]">
         <div className="flex flex-col items-center">
           <Logo className="w-10 h-10 mb-4" />
-          <div className="text-xs font-mono tracking-wider uppercase text-zinc-400 animate-pulse">Initializing Workspace...</div>
+          <div className="text-xs font-mono tracking-wider uppercase text-zinc-400 animate-pulse">Loading your workspace…</div>
+        </div>
+      </div>
+    );
+  }
+
+  // A signed-in user with no profile row. Previously this state was papered over
+  // by substituting the user id, so the app loaded and then quietly failed at
+  // every org-scoped query. Say what is wrong instead.
+  if (!org.id) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[#09090b]">
+        <div className="surface-card max-w-md rounded-lg p-6 text-center">
+          <Logo className="w-9 h-9 mb-4 mx-auto" />
+          <h1 className="text-sm font-semibold text-white mb-1.5">No organisation linked</h1>
+          <p className="text-xs leading-5 text-zinc-400 mb-5">
+            Your account is signed in but not attached to an organisation, so there
+            is nothing for it to read or write. Signing out and back in usually
+            fixes it; if not, ask an administrator to add you.
+          </p>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              onClick={() => session && fetchOrg(session.user.id)}
+              className="focus-ring rounded-md border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-[#222226]"
+            >
+              Try again
+            </button>
+            <button
+              onClick={() => supabase.auth.signOut()}
+              className="focus-ring rounded-md bg-white px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-zinc-200"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -164,11 +215,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
           <div className="h-4 w-px bg-[#27272a] hidden sm:block" />
 
-          {/* Org Selector Pill */}
-          <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#18181b] border border-[#27272a] text-xs font-medium text-zinc-300">
+          {/* The organisation this session is scoped to. Was a hard-coded
+              "Enterprise Workspace" label with a dropdown chevron that opened
+              nothing — there is no org switching to offer. */}
+          <div
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#18181b] border border-[#27272a] text-xs font-medium text-zinc-300"
+            title={org.name}
+          >
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span className="truncate max-w-[120px]">Enterprise Workspace</span>
-            <ChevronDown size={12} className="text-zinc-500" />
+            <span className="truncate max-w-[160px]">{org.name}</span>
           </div>
 
           {/* Desktop Nav Links */}
@@ -196,10 +251,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         {/* Right: Actions, Compliance & Profile */}
         <div className="flex items-center gap-3">
           
-          {/* Security Status */}
-          <div className="hidden xl:flex items-center gap-1.5 text-[11px] font-mono text-zinc-400 px-2 py-0.5 rounded bg-[#121215] border border-[#27272a]">
+          {/* What the database actually enforces. This said "SOC2 Verified",
+              which is a certification claim, and this project holds none. */}
+          <div
+            className="hidden xl:flex items-center gap-1.5 text-[11px] font-mono text-zinc-400 px-2 py-0.5 rounded bg-[#121215] border border-[#27272a]"
+            title="Every org-scoped table is behind a PostgreSQL row level security policy"
+          >
             <ShieldCheck size={13} className="text-emerald-400" />
-            <span>SOC2 Verified</span>
+            <span>RLS Isolated</span>
           </div>
 
           {/* New Proposal Shortcut Button */}

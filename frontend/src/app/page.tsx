@@ -1,984 +1,871 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { supabase } from "@/lib/supabase";
-import { Session } from "@supabase/supabase-js";
-import { 
-  UploadCloud, 
-  Sparkles, 
-  CheckCircle2, 
-  Download, 
-  Copy, 
-  Share2, 
-  Wand2, 
-  Loader2, 
-  FileText, 
-  RotateCcw, 
-  SlidersHorizontal, 
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
   FileCheck,
-  Building2,
-  DollarSign,
-  Target
+  FileText,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  Square,
 } from "lucide-react";
 import { toast } from "sonner";
-import { motion, AnimatePresence } from "framer-motion";
+import { supabase } from "@/lib/supabase";
+import { ApiError, apiFetch, apiJson, fetchHealth, type HealthReport } from "@/lib/api";
+import { estimatePages, extractOutline, markdownToHtml } from "@/lib/markdown";
+import { exportDocx, exportPdf, extractMermaidBlocks } from "@/lib/export";
+import { readEventStream, type StageState } from "@/lib/stream";
 import { cn } from "@/lib/utils";
-import TiptapEditor from "@/components/TiptapEditor";
+import TiptapEditor, { type RefineAction } from "@/components/TiptapEditor";
+import UploadDropzone, { type UploadStatus } from "@/components/studio/UploadDropzone";
+import AgentTimeline, { type StageRow } from "@/components/studio/AgentTimeline";
+import ReviewPanel, { type ReviewData } from "@/components/studio/ReviewPanel";
+import OutlineRail from "@/components/studio/OutlineRail";
+import BriefForm, {
+  AUTOFILLABLE,
+  EMPTY_BRIEF,
+  briefErrors,
+  type BriefFields,
+} from "@/components/studio/BriefForm";
 
-// ── Markdown to HTML helper ──────────────────────────────────────────────────
-function renderMarkdown(text: string): string {
-  // Pre-process mermaid blocks
-  const mermaidBlocks: string[] = [];
-  const processedText = text.replace(/```mermaid\n([\s\S]*?)```/g, (match, code) => {
-    mermaidBlocks.push(code.trim());
-    return `__MERMAID_BLOCK_${mermaidBlocks.length - 1}__`;
-  });
+const POLL_INTERVAL_MS = 2_000;
+const POLL_DEADLINE_MS = 4 * 60 * 1000;
+const PREVIEW_FRAME_MS = 90;
 
-  const lines = processedText.split('\n');
-  const html: string[] = [];
-  let inTable = false;
-  let inList = false;
-  let inOList = false;
-  let inBlockquote = false;
-  let isFirstTableRow = true;
+const JOB_COPY: Record<string, string> = {
+  queued: "Queued for processing…",
+  parsing: "Reading the document…",
+  embedding: "Indexing for retrieval…",
+  extracting_metadata: "Pulling out the requirements…",
+  ready: "Parsed and indexed for retrieval",
+};
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    if (line.startsWith('__MERMAID_BLOCK_')) {
-      if (inList) { html.push('</ul>'); inList = false; }
-      if (inBlockquote) { html.push('</blockquote>'); inBlockquote = false; }
-      const match = line.match(/__MERMAID_BLOCK_(\d+)__/);
-      if (match) {
-        const index = parseInt(match[1], 10);
-        const code = mermaidBlocks[index];
-        const escapedCode = code.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        html.push(`<div data-type="mermaid" data-code="${escapedCode}"></div>`);
-      }
-      continue;
-    }
-
-    if (/^\|[\s\-:|]+\|$/.test(line)) continue;
-
-    if (/^\|(.+)\|$/.test(line)) {
-      if (!inTable) { html.push('<table>'); inTable = true; isFirstTableRow = true; }
-      if (inList) { html.push('</ul>'); inList = false; }
-      if (inBlockquote) { html.push('</blockquote>'); inBlockquote = false; }
-      const cells = line.split('|').slice(1, -1);
-      const tag = isFirstTableRow ? 'th' : 'td';
-      const row = cells.map(c => `<${tag}>${c.trim()}</${tag}>`).join('');
-      html.push(`<tr>${row}</tr>`);
-      isFirstTableRow = false;
-      continue;
-    } else if (inTable) {
-      html.push('</table>'); inTable = false;
-    }
-
-    if (/^> (.*)$/.test(line)) {
-      if (!inBlockquote) { html.push('<blockquote>'); inBlockquote = true; }
-      if (inList) { html.push('</ul>'); inList = false; }
-      const content = line.replace(/^> ?/, '');
-      html.push(`<p>${applyInline(content)}</p>`);
-      continue;
-    } else if (inBlockquote) {
-      html.push('</blockquote>'); inBlockquote = false;
-    }
-
-    if (/^### (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h3>${line.slice(4)}</h3>`); continue; }
-    if (/^## (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h2>${line.slice(3)}</h2>`); continue; }
-    if (/^# (.+)$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } html.push(`<h1>${line.slice(2)}</h1>`); continue; }
-
-    if (/^---+$/.test(line)) { if (inList) { html.push('</ul>'); inList = false; } if (inOList) { html.push('</ol>'); inOList = false; } html.push('<hr>'); continue; }
-
-    if (/^[-*] (.+)$/.test(line)) {
-      if (inOList) { html.push('</ol>'); inOList = false; }
-      if (!inList) { html.push('<ul>'); inList = true; }
-      const content = line.replace(/^[-*] /, '');
-      html.push(`<li>${applyInline(content)}</li>`);
-      continue;
-    }
-
-    if (/^\d+\. (.+)$/.test(line)) {
-      if (inList) { html.push('</ul>'); inList = false; }
-      if (!inOList) { html.push('<ol>'); inOList = true; }
-      const content = line.replace(/^\d+\. /, '');
-      html.push(`<li>${applyInline(content)}</li>`);
-      continue;
-    }
-
-    if (line.trim() === '') continue;
-
-    if (inList) { html.push('</ul>'); inList = false; }
-    if (inOList) { html.push('</ol>'); inOList = false; }
-    html.push(`<p>${applyInline(line)}</p>`);
-  }
-  if (inTable) html.push('</table>');
-  if (inList) html.push('</ul>');
-  if (inOList) html.push('</ol>');
-  if (inBlockquote) html.push('</blockquote>');
-  return html.join('\n');
+interface JobStatus {
+  status: string;
+  error?: string;
+  metadata?: Record<string, unknown>;
+  chunks?: number;
 }
 
-function applyInline(text: string): string {
-  return text
-    .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.07);padding:1px 5px;border-radius:4px;font-family:monospace;font-size:12px;">$1</code>')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>');
-}
-
-// ── Upload Dropzone Component ────────────────────────────────────────────────
-interface UploadDropzoneProps {
-  onUpload: (file: File) => Promise<void>;
-  status: "idle" | "uploading" | "success";
-  uploadedFileName?: string;
-  pollMessage?: string;
-}
-
-function UploadDropzone({ onUpload, status, uploadedFileName, pollMessage }: UploadDropzoneProps) {
-  const [isDragging, setIsDragging] = useState(false);
-
-  const handleDrop = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (!file) return;
-    await onUpload(file);
-  };
-
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await onUpload(file);
-  };
-
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      aria-label="Upload Source RFP"
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          document.getElementById('file-upload-input')?.click();
-        }
-      }}
-      onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-      onDragLeave={() => setIsDragging(false)}
-      onDrop={handleDrop}
-      onClick={() => document.getElementById('file-upload-input')?.click()}
-      className={cn(
-        "relative w-full py-6 px-4 rounded-lg flex flex-col items-center justify-center transition-all duration-200 cursor-pointer border border-dashed text-center",
-        isDragging 
-          ? "bg-[#18181b] border-zinc-400 scale-[1.005]" 
-          : "bg-[#09090b] border-[#27272a] hover:border-zinc-500 hover:bg-[#101014]",
-        status === "success" && "border-zinc-600 bg-[#101014]"
-      )}
-    >
-      <input 
-        id="file-upload-input" 
-        type="file" 
-        accept=".pdf,.docx,.txt" 
-        onChange={handleFileChange} 
-        className="hidden" 
-        tabIndex={-1} 
-      />
-      
-      <AnimatePresence mode="wait">
-        {status === "idle" && (
-          <motion.div
-            key="idle"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="flex flex-col items-center pointer-events-none"
-          >
-            <div className="w-9 h-9 rounded-md bg-[#18181b] border border-[#27272a] flex items-center justify-center mb-2.5 text-zinc-400">
-              <UploadCloud size={18} className="text-zinc-300" />
-            </div>
-            <p className="text-xs font-semibold text-zinc-200">
-              Drag and drop source RFP specification, or <span className="text-white underline underline-offset-2">browse files</span>
-            </p>
-            <p className="text-[11px] text-zinc-500 mt-1 font-mono">Supports PDF, DOCX, or TXT (up to 25MB)</p>
-          </motion.div>
-        )}
-
-        {status === "uploading" && (
-          <motion.div
-            key="uploading"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="w-full max-w-[260px] flex flex-col items-center pointer-events-none py-1.5"
-          >
-            <div className="h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden mb-2.5">
-              <motion.div 
-                className="h-full bg-white rounded-full" 
-                initial={{ width: "0%" }}
-                animate={{ width: "100%" }}
-                transition={{ duration: 10, ease: "linear" }}
-              />
-            </div>
-            <span className="font-mono text-[10px] text-emerald-400 uppercase tracking-wider text-center h-4">
-              {pollMessage || "Parsing & Vectorizing Requirements..."}
-            </span>
-          </motion.div>
-        )}
-
-        {status === "success" && (
-          <motion.div
-            key="success"
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="flex items-center gap-3 text-white pointer-events-none py-1"
-          >
-            <div className="w-8 h-8 rounded-md bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
-              <CheckCircle2 size={16} />
-            </div>
-            <div className="text-left">
-              <p className="text-xs font-semibold text-white truncate max-w-[240px]">
-                {uploadedFileName || "RFP Ingested"}
-              </p>
-              <p className="text-[10px] font-mono text-emerald-400/90 mt-0.5 uppercase tracking-wide">
-                Vectorized & Requirements Extracted
-              </p>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
-
-// ── Main Page Component ──────────────────────────────────────────────────────
-export default function Home() {
+export default function StudioPage() {
   const [session, setSession] = useState<Session | null>(null);
-  const [orgId, setOrgId] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthReport | null>(null);
 
-  const DEFAULT_FORM = {
-    client_name: "", 
-    industry: "", 
-    rfp_title: "", 
-    org_name: "BidForge Enterprise",
-    deal_size: "", 
-    pain_points: "", 
-    differentiators: "", 
-    case_studies: "", 
-    compliance_reqs: "",
-    contact_name: "", 
-    contact_email: "", 
-    contact_phone: "", 
-    proposal_date: ""
-  };
+  const [brief, setBrief] = useState<BriefFields>(EMPTY_BRIEF);
+  const [showErrors, setShowErrors] = useState(false);
 
-  const [formData, setFormData] = useState(DEFAULT_FORM);
-  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<UploadStatus>("idle");
+  const [uploadMessage, setUploadMessage] = useState("");
+  const [uploadDetail, setUploadDetail] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [extracted, setExtracted] = useState<Record<string, string> | null>(null);
+  const [inferred, setInferred] = useState<string[]>([]);
+  const [applying, setApplying] = useState(false);
+
   const [generating, setGenerating] = useState(false);
-  const [uploadDone, setUploadDone] = useState(false);
-  const [, setPollMessage] = useState("");
-  const [uploadedFileName, setUploadedFileName] = useState("");
-  const [genElapsed, setGenElapsed] = useState(0);
-  const genTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  const [stages, setStages] = useState<StageRow[]>([]);
+  const [review, setReview] = useState<ReviewData | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [markdown, setMarkdown] = useState("");
+  const [proposalId, setProposalId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<"pdf" | "docx" | null>(null);
+  const [activeHeading, setActiveHeading] = useState(0);
 
-  const [proposalData, setProposalData] = useState<{
-    content: string; 
-    confidence_score: number; 
-    requires_human_review: boolean;
-  } | null>(null);
-  
-  // Streaming refs — content accumulates here without touching React state
-  const streamContentRef = useRef<string>("");
-  const streamDomRef = useRef<HTMLDivElement | null>(null);
-  const rafRef = useRef<number | null>(null);
-  const finalScoreRef = useRef<number>(0.85);
-  
-  const [editedContentHtml, setEditedContentHtml] = useState<string | null>(null);
-  const [editedContentText, setEditedContentText] = useState<string | null>(null);
-  const [extractedMeta, setExtractedMeta] = useState<Record<string, string> | null>(null);
-  const [autofilling, setAutofilling] = useState(false);
+  // Streaming: text lands in a ref and is painted straight to the DOM, so a
+  // 4,000-token draft does not trigger 4,000 React renders.
+  const draftRef = useRef("");
+  const [hasDraftText, setHasDraftText] = useState(false);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  // Render HTML directly
-  const renderedHtml = proposalData?.content ? renderMarkdown(proposalData.content) : "";
+  const errors = briefErrors(brief);
+  const hasErrors = Object.keys(errors).length > 0;
+  const token = session?.access_token ?? null;
+
+  /* ── Session ───────────────────────────────────────────────────────────── */
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      if (session) {
-        setOrgId(session.user.id);
-      }
-    });
-
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      if (session) setOrgId(session.user.id);
-    });
-
-    return () => subscription.unsubscribe();
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data } = supabase.auth.onAuthStateChange((_event, next) => setSession(next));
+    return () => data.subscription.unsubscribe();
   }, []);
 
-
   useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      const cards = document.querySelectorAll('.surface-card');
-      cards.forEach((card) => {
-        const rect = card.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        (card as HTMLElement).style.setProperty('--mouse-x', `${x}px`);
-        (card as HTMLElement).style.setProperty('--mouse-y', `${y}px`);
-      });
+    let active = true;
+    fetchHealth().then((report) => {
+      if (active) setHealth(report);
+    });
+    return () => {
+      active = false;
     };
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => window.removeEventListener('mousemove', handleMouseMove);
   }, []);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    setFormData(prev => ({ ...prev, [e.target.name]: e.target.value }));
+  // Tear everything down on unmount. The previous version left its status poll
+  // running forever after navigation.
+  useEffect(
+    () => () => {
+      if (pollRef.current) clearInterval(pollRef.current);
+      if (timerRef.current) clearInterval(timerRef.current);
+      abortRef.current?.abort();
+    },
+    [],
+  );
+
+  /* ── Brief ─────────────────────────────────────────────────────────────── */
+
+  const updateField = useCallback((name: keyof BriefFields, value: string) => {
+    setBrief((previous) => ({ ...previous, [name]: value }));
+  }, []);
+
+  const stopPolling = () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    pollRef.current = null;
   };
 
-  const clearForm = () => {
-    setFormData(DEFAULT_FORM);
-    setProposalData(null);
-    setEditedContentHtml(null);
-    setEditedContentText(null);
-    setExtractedMeta(null);
-    setUploadDone(false);
-    setUploadedFileName("");
-    toast.info("Reset workspace inputs");
+  const resetUpload = () => {
+    stopPolling();
+    setUploadStatus("idle");
+    setUploadMessage("");
+    setUploadDetail("");
+    setFileName("");
+    setExtracted(null);
+    setInferred([]);
   };
 
-  const applyAutofill = () => {
-    if (!extractedMeta) return;
-    setAutofilling(true);
-    const fields = ['client_name', 'industry', 'rfp_title', 'deal_size', 'pain_points', 'compliance_reqs', 'differentiators', 'case_studies'] as const;
-    fields.forEach((field, i) => {
-      setTimeout(() => {
-        setFormData(prev => ({
-          ...prev,
-          [field]: extractedMeta[field] || prev[field],
-        }));
-        if (i === fields.length - 1) {
-          setTimeout(() => {
-            setAutofilling(false);
-            toast.success("Strategic matrix aligned with extracted RFP data");
-          }, 150);
-        }
-      }, i * 60);
+  const resetAll = () => {
+    abortRef.current?.abort();
+    if (timerRef.current) clearInterval(timerRef.current);
+    resetUpload();
+    setBrief(EMPTY_BRIEF);
+    setShowErrors(false);
+    setMarkdown("");
+    draftRef.current = "";
+    setHasDraftText(false);
+    setStages([]);
+    setReview(null);
+    setWarnings([]);
+    setProposalId(null);
+    setGenerating(false);
+    setElapsed(0);
+    toast.info("Workspace cleared");
+  };
+
+  const applyExtracted = () => {
+    if (!extracted) return;
+    setApplying(true);
+    setBrief((previous) => {
+      const next = { ...previous };
+      for (const field of AUTOFILLABLE) {
+        const value = extracted[field];
+        // Never clobber something the user typed.
+        if (value && !previous[field].trim()) next[field] = value;
+      }
+      return next;
     });
+    setTimeout(() => {
+      setApplying(false);
+      toast.success("Brief filled from the RFP — check the flagged fields before generating");
+    }, 260);
   };
 
-  const handleUpload = async (fileToUpload: File) => {
-    if (!session) return;
-    setUploading(true);
-    setUploadDone(false);
-    setUploadedFileName(fileToUpload.name);
-    setPollMessage("Uploading to server...");
+  /* ── Upload ────────────────────────────────────────────────────────────── */
+
+  const handleUpload = async (file: File) => {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const activeSession = sessionData?.session ?? session;
+    if (!activeSession) {
+      toast.error("Sign in before uploading.");
+      return;
+    }
+    stopPolling();
+    setUploadStatus("uploading");
+    setUploadMessage("Uploading…");
+    setFileName(file.name);
+    setExtracted(null);
+    setInferred([]);
+
     const form = new FormData();
-    form.append("file", fileToUpload);
-    form.append("org_id", orgId || "default-org");
-    
+    form.append("file", file);
+
+    let documentId: string;
     try {
-      const res = await fetch("http://localhost:8000/rfp/upload", {
+      const data = await apiJson<{ status: string; document_id: string }>("/rfp/upload", {
         method: "POST",
-        headers: { "Authorization": `Bearer ${session.access_token}` },
+        token: activeSession.access_token,
         body: form,
       });
-      
-      if (res.ok) {
-        const data = await res.json();
-        if (data.status === "processing") {
-          const documentId = data.document_id;
-          
-          // Start Polling
-          const pollInterval = setInterval(async () => {
-            try {
-              const statusRes = await fetch(`http://localhost:8000/rfp/status/${documentId}`, {
-                headers: { "Authorization": `Bearer ${session.access_token}` },
-              });
-              if (statusRes.ok) {
-                const job = await statusRes.json();
-                
-                if (job.status === "parsing") {
-                    setPollMessage("AI is reading and parsing document...");
-                } else if (job.status === "extracting_metadata") {
-                    setPollMessage("Extracting key requirements...");
-                } else if (job.status === "ready") {
-                    clearInterval(pollInterval);
-                    setUploading(false);
-                    setUploadDone(true);
-                    setPollMessage("");
-                    if (job.metadata && Object.keys(job.metadata).length > 0) {
-                      setExtractedMeta(job.metadata);
-                      toast.success("RFP parsed: key requirements extracted");
-                    } else {
-                      setExtractedMeta(null);
-                      toast.info("RFP uploaded successfully");
-                    }
-                } else if (job.status === "error") {
-                    clearInterval(pollInterval);
-                    setUploading(false);
-                    setUploadDone(false);
-                    setPollMessage("");
-                    toast.error(`Processing failed: ${job.error}`);
-                }
-              }
-            } catch {
-              // Ignore network errors during polling to avoid crashing
-            }
-          }, 2000);
-          
-        } else {
-            // Fallback for immediate response (if backend changes)
-            setUploading(false);
-            setUploadDone(true);
-        }
-      } else {
-        const errorText = await res.text();
-        toast.error(`Document upload failed: ${errorText}`);
-        setUploading(false);
-        setUploadDone(false);
-      }
-    } catch {
-      toast.error("Cannot reach backend server on port 8000.");
-      setUploading(false);
-      setUploadDone(false);
+      documentId = data.document_id;
+    } catch (error) {
+      setUploadStatus("error");
+      setUploadMessage(
+        error instanceof ApiError
+          ? error.message
+          : "Could not reach the API. Is the backend running on port 8000?",
+      );
+      return;
     }
-  };
 
-  const handleGenerate = async () => {
-    if (!formData.client_name || !formData.rfp_title) {
-      return toast.error("Client organization and RFP initiative title are required.");
-    }
-    if (!session) return;
-    
-    setGenerating(true);
-    let score = 0.74;
-    if (formData.pain_points && formData.pain_points.length > 10) score += 0.08;
-    if (formData.differentiators && formData.differentiators.length > 10) score += 0.08;
-    if (formData.case_studies && formData.case_studies.length > 10) score += 0.05;
-    if (formData.deal_size) score += 0.02;
-    if (extractedMeta) score += 0.03;
-    const finalScore = Math.min(0.98, score);
-    finalScoreRef.current = finalScore;
+    setUploadMessage(JOB_COPY.queued);
+    const deadline = Date.now() + POLL_DEADLINE_MS;
 
-    // Reset stream state — show empty canvas immediately 
-    streamContentRef.current = "";
-    setProposalData({ content: "", confidence_score: finalScore, requires_human_review: false });
-    setGenElapsed(0);
-    genTimerRef.current = setInterval(() => setGenElapsed(prev => prev + 1), 1000);
-
-    // Start rAF loop — writes directly to the DOM, bypassing React entirely
-    let rafRunning = true;
-    const flushToDom = () => {
-      if (!rafRunning) return;
-      if (streamDomRef.current) {
-        streamDomRef.current.innerHTML = renderMarkdown(streamContentRef.current);
-      }
-      rafRef.current = requestAnimationFrame(flushToDom);
-    };
-    rafRef.current = requestAnimationFrame(flushToDom);
-
-    try {
-      const res = await fetch("http://localhost:8000/proposal/generate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${session.access_token}`
-        },
-        body: JSON.stringify({ org_id: orgId || "default-org", ...formData }),
-      });
-      
-      if (!res.ok) {
-        toast.error("Proposal synthesis failed on server.");
-        setGenerating(false);
+    pollRef.current = setInterval(async () => {
+      if (Date.now() > deadline) {
+        stopPolling();
+        setUploadStatus("error");
+        setUploadMessage("Processing is taking longer than four minutes. Fill the brief in by hand.");
         return;
       }
-      
-      const reader = res.body?.getReader();
-      const decoder = new TextDecoder();
-      
-      if (reader) {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (value) {
-            const chunkText = decoder.decode(value, { stream: true });
-            if (chunkText.includes("<CLEAR>")) {
-              streamContentRef.current = chunkText.split("<CLEAR>").pop() ?? "";
-            } else {
-              streamContentRef.current += chunkText;
+
+      let job: JobStatus;
+      try {
+        job = await apiJson<JobStatus>(`/rfp/status/${documentId}`);
+      } catch (error) {
+        // A single failed poll is not fatal; a 404 means the job is gone.
+        if (error instanceof ApiError && error.status === 404) {
+          stopPolling();
+          setUploadStatus("error");
+          setUploadMessage("That upload is no longer available on the server.");
+        }
+        return;
+      }
+
+      if (job.status === "ready") {
+        stopPolling();
+        setUploadStatus("success");
+        setUploadMessage("");
+
+        const metadata = job.metadata ?? {};
+        const inferredKeys = Array.isArray(metadata.inferred)
+          ? (metadata.inferred as unknown[]).map(String)
+          : [];
+        const flat: Record<string, string> = {};
+        for (const [key, value] of Object.entries(metadata)) {
+          if (key === "inferred") continue;
+          flat[key] = Array.isArray(value) ? value.map(String).join(", ") : String(value ?? "");
+        }
+        const found = Object.values(flat).filter((value) => value.trim()).length;
+
+        setExtracted(found ? flat : null);
+        setInferred(inferredKeys);
+        setUploadDetail(
+          job.chunks
+            ? `Indexed in ${job.chunks} chunk${job.chunks === 1 ? "" : "s"}${found ? ` · ${found} field${found === 1 ? "" : "s"} extracted` : ""}`
+            : "Parsed and indexed for retrieval",
+        );
+        toast.success(found ? "RFP parsed — brief ready to fill" : "RFP indexed");
+        return;
+      }
+
+      if (job.status === "error") {
+        stopPolling();
+        setUploadStatus("error");
+        setUploadMessage(job.error || "Processing failed.");
+        return;
+      }
+
+      setUploadMessage(JOB_COPY[job.status] ?? "Processing…");
+    }, POLL_INTERVAL_MS);
+  };
+
+  /* ── Generation ────────────────────────────────────────────────────────── */
+
+  /**
+   * Paint the incoming stream straight to the DOM.
+   *
+   * Re-parsing the whole draft is cheap; re-rendering React 4,000 times is not,
+   * so deltas accumulate in a ref and this repaints on a frame budget instead.
+   */
+  const paintPreview = useCallback(() => {
+    let lastPaint = 0;
+    let raf = 0;
+
+    const frame = (now: number) => {
+      if (now - lastPaint >= PREVIEW_FRAME_MS && previewRef.current) {
+        lastPaint = now;
+        previewRef.current.innerHTML = markdownToHtml(draftRef.current);
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  const handleGenerate = async () => {
+    if (hasErrors) {
+      setShowErrors(true);
+      toast.error("Fill in the required fields first.");
+      return;
+    }
+    if (!session) {
+      toast.error("Sign in to generate a proposal.");
+      return;
+    }
+    if (health && health.generation === false) {
+      toast.error("The API has no model key configured, so it cannot generate.");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    // Local, because the `markdown` state read inside this closure is the value
+    // captured when the handler was created, not the value after the stream ends.
+    let assembled = false;
+
+    draftRef.current = "";
+    setHasDraftText(false);
+    setMarkdown("");
+    setReview(null);
+    setWarnings([]);
+    setProposalId(null);
+    setStages([]);
+    setElapsed(0);
+    setGenerating(true);
+
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => setElapsed((value) => value + 1), 1000);
+    const stopPainting = paintPreview();
+
+    try {
+      const response = await apiFetch("/proposal/generate", {
+        method: "POST",
+        token,
+        signal: controller.signal,
+        body: brief,
+      });
+
+      for await (const event of readEventStream(response, controller.signal)) {
+        switch (event.type) {
+          case "start":
+            setStages(
+              event.stages.map((stage) => ({
+                id: stage.id,
+                label: stage.label,
+                state: "pending" as StageState,
+              })),
+            );
+            break;
+
+          case "context":
+            setStages((previous) =>
+              previous.map((stage) =>
+                stage.id === "strategy"
+                  ? {
+                      ...stage,
+                      detail: event.retrieved
+                        ? `${event.chars.toLocaleString()} characters of RFP context retrieved`
+                        : "No RFP context — drafting from the brief alone",
+                    }
+                  : stage,
+              ),
+            );
+            break;
+
+          case "status":
+            setStages((previous) => {
+              const index = previous.findIndex((stage) => stage.id === event.stage);
+              if (index === -1) {
+                return [...previous, { id: event.stage, label: event.label, state: event.state, detail: event.detail }];
+              }
+              const next = [...previous];
+              next[index] = {
+                ...next[index],
+                label: event.label || next[index].label,
+                state: event.state,
+                detail: event.detail ?? next[index].detail,
+              };
+              return next;
+            });
+            break;
+
+          case "review":
+            setReview({
+              winScore: event.win_score,
+              gaps: event.gaps ?? [],
+              advice: event.advice ?? "",
+              challengeRisk: event.challenge_risk ?? "",
+            });
+            break;
+
+          case "delta":
+            draftRef.current += event.text;
+            setHasDraftText(true);
+            break;
+
+          case "document":
+            assembled = true;
+            draftRef.current = event.markdown;
+            setHasDraftText(true);
+            setWarnings(event.warnings ?? []);
+            setMarkdown(event.markdown);
+            break;
+
+          case "error":
+            toast.error(event.message);
+            break;
+
+          case "done":
+            setProposalId(event.proposal_id);
+            if (event.warnings?.length) {
+              setWarnings((previous) => Array.from(new Set([...previous, ...event.warnings])));
             }
-          }
-          if (done) break;
+            break;
         }
       }
 
-      // Stop rAF, do ONE final React state commit with the completed content
-      rafRunning = false;
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      const finalContent = streamContentRef.current;
-      setProposalData({ content: finalContent, confidence_score: finalScore, requires_human_review: false });
-      toast.success("Executive proposal synthesized");
+      // A stream that ended without a `document` event still leaves the deltas,
+      // so the user keeps the narrative rather than an empty canvas.
+      if (!assembled && draftRef.current.trim()) setMarkdown(draftRef.current);
+      if (draftRef.current.trim()) toast.success("Draft ready");
     } catch (error) {
-      console.error(error);
-      toast.error("Synthesis stream interrupted.");
+      if (controller.signal.aborted) {
+        toast.info("Generation stopped");
+        if (draftRef.current.trim()) setMarkdown(draftRef.current);
+      } else {
+        toast.error(
+          error instanceof ApiError
+            ? error.message
+            : error instanceof Error
+              ? error.message
+              : "Generation failed.",
+        );
+      }
     } finally {
+      stopPainting();
+      if (timerRef.current) clearInterval(timerRef.current);
+      timerRef.current = null;
+      abortRef.current = null;
       setGenerating(false);
-      if (genTimerRef.current) clearInterval(genTimerRef.current);
+      setStages((previous) =>
+        previous.map((stage) => (stage.state === "running" ? { ...stage, state: "done" } : stage)),
+      );
     }
   };
 
-  // Keyboard shortcut: ⌘+Enter to trigger proposal synthesis
+  const stopGenerating = () => abortRef.current?.abort();
+
+  /* ── ⌘↵ ────────────────────────────────────────────────────────────────── */
+
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (!generating && formData.client_name && formData.rfp_title) {
-          handleGenerate();
-        }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        event.preventDefault();
+        if (!generating) void handleGenerate();
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [generating, formData.client_name, formData.rfp_title]);
+  }, [generating, brief, session, health]);
 
-  const uploadStatus = uploading ? "uploading" : (uploadDone ? "success" : "idle");
+  /* ── Refine ────────────────────────────────────────────────────────────── */
 
-  // Word count & Read time calculation
-  const currentText = editedContentText || proposalData?.content || "";
-  const wordCount = currentText.trim() ? currentText.trim().split(/\s+/).length : 0;
-  const readTimeMinutes = Math.max(1, Math.ceil(wordCount / 200));
+  const handleRefine = useCallback(
+    async (action: RefineAction, selection: string) => {
+      const data = await apiJson<{ text: string }>("/proposal/refine", {
+        method: "POST",
+        token,
+        body: {
+          action,
+          text: selection,
+          client_name: brief.client_name,
+          rfp_title: brief.rfp_title,
+        },
+      });
+      return data.text;
+    },
+    [token, brief.client_name, brief.rfp_title],
+  );
+
+  /* ── Export ────────────────────────────────────────────────────────────── */
+
+  const runExport = async (format: "pdf" | "docx") => {
+    if (!markdown.trim() || exporting) return;
+    setExporting(format);
+    const label = format.toUpperCase();
+    const diagramCount = extractMermaidBlocks(markdown).length;
+    toast.loading(
+      diagramCount ? `Rendering ${label} · drawing ${diagramCount} diagram${diagramCount === 1 ? "" : "s"}…` : `Rendering ${label}…`,
+      { id: `export-${format}` },
+    );
+
+    try {
+      const meta = {
+        clientName: brief.client_name,
+        rfpTitle: brief.rfp_title,
+        orgName: brief.org_name,
+        proposalDate: brief.proposal_date,
+        contactName: brief.contact_name,
+        contactEmail: brief.contact_email,
+        contactPhone: brief.contact_phone,
+      };
+      const result = await (format === "pdf" ? exportPdf : exportDocx)(markdown, meta, token);
+
+      const shortfall = result.diagramsTotal - result.diagramsEmbedded;
+      toast.success(
+        shortfall > 0
+          ? `${result.filename} · ${shortfall} diagram${shortfall === 1 ? "" : "s"} could not be drawn`
+          : result.filename,
+        { id: `export-${format}` },
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof ApiError ? error.message : `${label} export failed.`,
+        { id: `export-${format}` },
+      );
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  /* ── Derived ───────────────────────────────────────────────────────────── */
+
+  const outline = useMemo(() => extractOutline(markdown), [markdown]);
+  const words = useMemo(() => (markdown.match(/\S+/g) ?? []).length, [markdown]);
+  const pages = useMemo(() => estimatePages(markdown), [markdown]);
+  const hasDocument = markdown.trim().length > 0;
+
+  // Track which section the reader is on. Throttled to one measurement a frame.
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container || !hasDocument) return;
+
+    let queued = false;
+    const measure = () => {
+      queued = false;
+      const headings = container.querySelectorAll<HTMLElement>(
+        ".doc-prose h1, .doc-prose h2, .doc-prose h3",
+      );
+      const cutoff = container.scrollTop + 96;
+      let index = 0;
+      headings.forEach((heading, i) => {
+        if (heading.offsetTop <= cutoff) index = i;
+      });
+      setActiveHeading(index);
+    };
+
+    const onScroll = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(measure);
+    };
+
+    container.addEventListener("scroll", onScroll, { passive: true });
+    measure();
+    return () => container.removeEventListener("scroll", onScroll);
+  }, [hasDocument, markdown]);
+
+  const scrollToHeading = (index: number) => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const headings = container.querySelectorAll<HTMLElement>(
+      ".doc-prose h1, .doc-prose h2, .doc-prose h3",
+    );
+    const target = headings[index];
+    if (target) container.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: "smooth" });
+  };
+
+  const spotlight = (event: React.PointerEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const rect = element.getBoundingClientRect();
+    element.style.setProperty("--mouse-x", `${event.clientX - rect.left}px`);
+    element.style.setProperty("--mouse-y", `${event.clientY - rect.top}px`);
+  };
+
+  const autofillState = !extracted
+    ? uploadStatus === "success"
+      ? ("no-data" as const)
+      : ("unavailable" as const)
+    : applying
+      ? ("applying" as const)
+      : ("ready" as const);
+
+  const pdfDisabled = !hasDocument || exporting !== null || health?.export_pdf === false;
+  const docxDisabled = !hasDocument || exporting !== null || health?.export_docx === false;
+
+  /* ── Render ────────────────────────────────────────────────────────────── */
 
   return (
-    <div className="w-full relative z-10 max-w-[1440px] mx-auto">
-      
-      {/* Header Bar */}
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-5 mb-7 border-b border-[#27272a] gap-4">
+    <div className="relative z-10 mx-auto w-full max-w-[1500px]">
+      <header className="mb-7 flex flex-col gap-4 border-b border-[#27272a] pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded bg-white/[0.04] border border-[#27272a] text-zinc-300 font-mono text-[10px] uppercase tracking-wider mb-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            Active Session
-          </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">
-            Proposal Studio
-          </h1>
-          <p className="text-xs text-zinc-400 mt-1 max-w-2xl">
-            Ingest RFP specifications, calibrate commercial & strategic levers, and synthesize board-ready deliverables.
+          <h1 className="text-[22px] font-semibold tracking-tight text-white">Proposal studio</h1>
+          <p className="mt-1.5 max-w-2xl text-[13px] leading-5 text-zinc-400">
+            Upload the RFP, fill in what you can actually stand behind, and generate a
+            submission-ready document. Tables and diagrams are built from validated data,
+            not written by the model.
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <button 
-            onClick={clearForm}
-            className="px-2.5 py-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-[#18181b] border border-transparent hover:border-[#27272a] transition-colors text-xs inline-flex items-center gap-1.5 cursor-pointer"
-            title="Reset fields"
+        <div className="flex items-center gap-2">
+          {health === null ? (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-[#27272a] bg-[#101014] px-2.5 py-1.5 text-[11px] text-zinc-500">
+              <Loader2 size={11} className="animate-spin" /> Checking API
+            </span>
+          ) : (
+            <span
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px]",
+                health.generation
+                  ? "border-emerald-500/20 bg-emerald-500/[0.06] text-emerald-400"
+                  : "border-amber-500/25 bg-amber-500/[0.06] text-amber-400",
+              )}
+              title={
+                health.generation
+                  ? "The API can reach the model."
+                  : "The API has no model key configured."
+              }
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  health.generation ? "bg-emerald-400" : "bg-amber-400",
+                )}
+              />
+              {health.generation ? "API ready" : "No model key"}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={resetAll}
+            className="focus-ring inline-flex items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1.5 text-[12px] text-zinc-400 transition-colors hover:border-[#27272a] hover:bg-[#18181b] hover:text-white"
           >
-            <RotateCcw size={13} />
-            <span>Reset</span>
+            <RotateCcw size={13} /> Reset
           </button>
         </div>
       </header>
 
-      {/* 2-Column Workspace Grid */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-7 items-start">
-
-        {/* ── LEFT COLUMN: Input Matrix (Generous Spacing) ── */}
-        <div className="xl:col-span-5 flex flex-col gap-6">
-
-          {/* Section 1: RFP Ingestion */}
-          <div className="surface-card p-5 rounded-lg">
-            <div className="flex items-center justify-between mb-3.5">
-              <div className="flex items-center gap-2">
-                <FileText size={15} className="text-zinc-400" />
-                <span className="text-xs font-semibold text-white tracking-tight">
-                  Source RFP Specification
-                </span>
-              </div>
-              <span className="text-[10px] font-mono text-zinc-500 uppercase tracking-wider">Step 01</span>
+      <div className="grid grid-cols-1 items-start gap-7 xl:grid-cols-12">
+        {/* ── Left: inputs ─────────────────────────────────────────────── */}
+        <div className="flex flex-col gap-6 xl:col-span-5">
+          <div className="surface-card rounded-lg p-5" onPointerMove={spotlight}>
+            <div className="mb-4 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-[12px] font-semibold text-white">
+                <FileText size={14} className="text-zinc-400" />
+                Source RFP
+              </span>
+              <span className="text-[10px] font-medium tracking-wider text-zinc-500 uppercase">
+                Step 1 · optional
+              </span>
             </div>
-            
-            <UploadDropzone 
-              onUpload={handleUpload} 
-              status={uploadStatus} 
-              uploadedFileName={uploadedFileName}
+            <UploadDropzone
+              onUpload={handleUpload}
+              onClear={resetUpload}
+              status={uploadStatus}
+              fileName={fileName}
+              message={uploadMessage}
+              detail={uploadDetail}
+              disabled={!session}
             />
+            {health?.embeddings === false && uploadStatus === "success" && (
+              <p className="mt-3 flex items-start gap-1.5 text-[11px] leading-4 text-zinc-500">
+                <AlertTriangle size={11} className="mt-px shrink-0 text-amber-500/70" />
+                Retrieval is off on this server, so the draft will use the brief below rather
+                than quoting the RFP directly.
+              </p>
+            )}
           </div>
 
-          {/* Section 2: Strategic Parameters & Context Form */}
-          <div className="surface-card p-6 rounded-lg">
-            
-            {/* Header */}
-            <div className="flex items-center justify-between mb-6 pb-3 border-b border-[#27272a]">
-              <div>
-                <span className="text-sm font-semibold text-white tracking-tight flex items-center gap-2">
-                  <SlidersHorizontal size={15} className="text-zinc-400" />
-                  Strategic Parameters & Context
-                </span>
-                <p className="text-[11px] text-zinc-400 mt-0.5">
-                  Tailor the core pillars of your executive response
-                </p>
-              </div>
-              <div className="flex items-center gap-4">
-                  <button 
-                    onClick={applyAutofill} 
-                    disabled={autofilling || !extractedMeta || !uploadDone}
-                    title={!uploadDone ? "Upload an RFP to enable Auto-Fill." : !extractedMeta ? "AI Quota Exceeded during upload. Please wait 1 min and re-upload to use Auto-Fill." : "Extract strategic parameters from the uploaded RFP"}
-                    className={`px-3 py-1.5 rounded-md border text-[11px] font-medium transition-colors inline-flex items-center gap-1.5 shadow-sm ${
-                      (!extractedMeta || !uploadDone)
-                        ? "bg-[#1f1f22] border-[#27272a] text-[#52525b] cursor-not-allowed" 
-                        : "bg-[#18181b] hover:bg-[#222226] border-[#27272a] text-zinc-200 cursor-pointer"
-                    }`}
-                  >
-                    <Wand2 size={12} className={autofilling ? "animate-spin" : ""} />
-                    <span>{!uploadDone ? "Auto-Fill Matrix" : !extractedMeta ? "Auto-Fill (Quota Exceeded)" : autofilling ? "Applying..." : "Auto-Fill Matrix"}</span>
-                  </button>
-                <span className="text-[10px] font-mono text-zinc-500 uppercase tracking-wider">Step 02</span>
-              </div>
-            </div>
+          <div className="surface-card rounded-lg p-6" onPointerMove={spotlight}>
+            <BriefForm
+              brief={brief}
+              errors={showErrors ? errors : {}}
+              inferred={inferred}
+              onChange={updateField}
+              onAutofill={applyExtracted}
+              autofillState={autofillState}
+            />
 
-            {/* Well-Spaced Form Sections */}
-            <div className="space-y-6">
-              
-              {/* Group A: Target Entity & Opportunity */}
-              <div className="space-y-4">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-                  <Building2 size={13} className="text-zinc-400" />
-                  <span>Target Account & Initiative</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                      Client Organization *
-                    </label>
-                    <input 
-                      type="text" 
-                      name="client_name" 
-                      value={formData.client_name} 
-                      onChange={handleChange} 
-                      placeholder="e.g. Goldman Sachs, NHS Digital" 
-                      className="premium-input" 
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                      Industry Sector
-                    </label>
-                    <input 
-                      type="text" 
-                      name="industry" 
-                      value={formData.industry} 
-                      onChange={handleChange} 
-                      placeholder="e.g. Banking & Financial Services" 
-                      className="premium-input" 
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                    RFP Initiative Title *
-                  </label>
-                  <input 
-                    type="text" 
-                    name="rfp_title" 
-                    value={formData.rfp_title} 
-                    onChange={handleChange} 
-                    placeholder="e.g. Enterprise Zero-Trust Core Migration 2026" 
-                    className="premium-input" 
-                  />
-                </div>
-              </div>
-
-              <div className="w-full border-t border-[#27272a]" />
-
-              {/* Group B: Commercials & Responding Organization */}
-              <div className="space-y-4">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-                  <DollarSign size={13} className="text-zinc-400" />
-                  <span>Commercial & Bidding Scope</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                      Responding Entity
-                    </label>
-                    <input 
-                      type="text" 
-                      name="org_name" 
-                      value={formData.org_name} 
-                      onChange={handleChange} 
-                      placeholder="BidForge Enterprise" 
-                      className="premium-input" 
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                      Target Contract Value / Budget
-                    </label>
-                    <input 
-                      type="text" 
-                      name="deal_size" 
-                      value={formData.deal_size} 
-                      onChange={handleChange} 
-                      placeholder="e.g. $1,450,000" 
-                      className="premium-input" 
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="w-full border-t border-[#27272a]" />
-
-              {/* Group C: Strategic Levers & Content */}
-              <div className="space-y-5">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-                  <Target size={13} className="text-zinc-400" />
-                  <span>Strategic Levers & Narrative</span>
-                </div>
-
-                {/* Differentiators */}
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                    Key Competitive Differentiators
-                  </label>
-                  <textarea 
-                    name="differentiators" 
-                    value={formData.differentiators} 
-                    onChange={handleChange} 
-                    placeholder="e.g. Zero-trust native architecture, 99.999% SLA guarantee, dedicated US/EU based engineering team, automated compliance auditing..." 
-                    rows={3} 
-                    className="premium-input" 
-                  />
-                </div>
-
-                {/* Pain Points */}
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                    Client Pain Points & Challenges Addressed
-                  </label>
-                  <textarea 
-                    name="pain_points" 
-                    value={formData.pain_points} 
-                    onChange={handleChange} 
-                    placeholder="e.g. High latency in legacy database, recurring downtime, vulnerability to regulatory compliance audits, high maintenance overhead..." 
-                    rows={3} 
-                    className="premium-input" 
-                  />
-                </div>
-
-                {/* Compliance Requirements */}
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                    Compliance & Security Requirements
-                  </label>
-                  <textarea 
-                    name="compliance_reqs" 
-                    value={formData.compliance_reqs} 
-                    onChange={handleChange} 
-                    placeholder="e.g. SOC 2 Type II, ISO 27001, HIPAA compliant data processing..." 
-                    rows={2} 
-                    className="premium-input" 
-                  />
-                </div>
-
-                {/* Case Studies */}
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-300 mb-1.5">
-                    Relevant Case Studies & Evidence Proof Points
-                  </label>
-                  <textarea 
-                    name="case_studies" 
-                    value={formData.case_studies} 
-                    onChange={handleChange} 
-                    placeholder="e.g. Migrated Global Tier-1 Investment Bank in 4 months with zero system downtime and 42% operational cost reduction..." 
-                    rows={3} 
-                    className="premium-input" 
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Synthesize Button with Generous Margin */}
-            <div className="mt-8 pt-2">
-              <button
-                onClick={handleGenerate}
-                disabled={generating || !formData.client_name || !formData.rfp_title}
-                className="w-full py-3 px-4 rounded-md bg-white text-zinc-950 font-bold text-xs hover:bg-zinc-200 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
-              >
-                {generating ? (
-                  <>
-                    <Loader2 size={14} className="animate-spin text-zinc-950" />
-                    <span>Synthesizing Document Core ({genElapsed}s)...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles size={14} />
-                    <span>Synthesize Executive Proposal</span>
-                    <span className="ml-1 text-[10px] font-mono opacity-60 bg-black/10 px-1.5 py-0.5 rounded">⌘↵</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* ── RIGHT COLUMN: Executive Document Studio Canvas ── */}
-        <div className="xl:col-span-7 h-[calc(100vh-140px)] xl:sticky top-4">
-          <div className="proposal-canvas-card flex flex-col h-full">
-            
-            {/* Document Header Toolbar */}
-            <div className="px-5 py-3 flex items-center justify-between border-b border-[#27272a] bg-[#101014] z-20 shrink-0">
-              <div className="flex items-center gap-3">
-                <span className="text-xs font-bold text-white tracking-tight">Proposal Canvas</span>
-                
-                {proposalData ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-mono text-[10px] font-semibold uppercase tracking-wider">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    {Math.round(proposalData.confidence_score * 100)}% Strategic Fit
-                  </span>
-                ) : (
-                  <span className="px-2.5 py-0.5 rounded bg-zinc-800/80 border border-zinc-700/50 text-zinc-400 font-mono text-[10px] uppercase tracking-wider">
-                    Draft Canvas
-                  </span>
-                )}
-
-                {wordCount > 0 && (
-                  <span className="hidden sm:inline-block text-[11px] font-mono text-zinc-500">
-                    {wordCount} words • ~{readTimeMinutes} min read
-                  </span>
-                )}
-              </div>
-
-              {/* Action Toolbar */}
-              <div className="flex items-center gap-2">
-                <button 
-                  disabled={!proposalData}
-                  onClick={() => {
-                    navigator.clipboard.writeText(editedContentText || proposalData?.content || "");
-                    toast.success("Proposal text copied to clipboard");
-                  }}
-                  className="p-1.5 rounded text-zinc-400 hover:text-white hover:bg-[#18181b] border border-transparent hover:border-[#27272a] transition-colors disabled:opacity-30 cursor-pointer" 
-                  title="Copy Document Text"
-                  aria-label="Copy Document Text"
+            <div className="mt-8">
+              {generating ? (
+                <button
+                  type="button"
+                  onClick={stopGenerating}
+                  className="focus-ring inline-flex w-full items-center justify-center gap-2 rounded-md border border-[#27272a] bg-[#18181b] px-4 py-3 text-[12px] font-semibold text-zinc-200 transition-colors hover:bg-[#222226]"
                 >
-                  <Copy size={14} />
+                  <Square size={12} /> Stop generating ({elapsed}s)
                 </button>
-                
-                <button 
-                  disabled={!proposalData}
-                  onClick={async () => {
-                    const { generateDocx } = await import("@/lib/doc_generation");
-                    generateDocx(editedContentHtml || renderedHtml, `${formData.client_name || "Executive"}_Proposal.docx`, orgId || "");
-                    toast.success("Exported Word document (.docx)");
-                  }}
-                  className="px-3 py-1.5 rounded-md bg-[#18181b] hover:bg-[#222226] border border-[#27272a] text-zinc-200 font-medium text-xs transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-30"
-                >
-                  <Download size={13} /> 
-                  <span>DOCX</span>
-                </button>
-
-                <button 
-                  disabled={!proposalData}
-                  onClick={async () => {
-                    toast.loading("Rendering enterprise PDF...", { id: "pdf-export" });
-                    try {
-                      const token = (await (await import("@/lib/supabase")).supabase.auth.getSession()).data.session?.access_token;
-                      const res = await fetch("http://localhost:8000/export/pdf", {
-                        method: "POST",
-                        headers: {
-                          "Content-Type": "application/json",
-                          "Authorization": `Bearer ${token}`,
-                        },
-                        body: JSON.stringify({
-                          markdown_content: proposalData?.content || "",
-                          client_name: formData.client_name || "Client",
-                          rfp_title: formData.rfp_title || "Proposal",
-                          org_name: formData.org_name || "BidForge",
-                          proposal_date: formData.proposal_date || "",
-                        }),
-                      });
-                      if (!res.ok) throw new Error("Backend PDF rendering failed");
-                      const blob = await res.blob();
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = `${formData.client_name || "Executive"}_Proposal.pdf`;
-                      a.click();
-                      URL.revokeObjectURL(url);
-                      toast.success("Enterprise PDF Exported", { id: "pdf-export" });
-                    } catch {
-                      // Fallback to client-side html2pdf.js if backend fails
-                      try {
-                        const { generatePdf } = await import("@/lib/doc_generation");
-                        await generatePdf("proposal-output-render", `${formData.client_name || "Executive"}_Proposal.pdf`, orgId || "");
-                        toast.success("PDF Exported (client fallback)", { id: "pdf-export" });
-                      } catch {
-                        toast.error("Failed to generate PDF.", { id: "pdf-export" });
-                      }
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-md bg-white text-zinc-950 font-bold text-xs hover:bg-zinc-200 transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-30"
-                >
-                  <Share2 size={13} /> 
-                  <span>PDF</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Document Content Canvas */}
-            <div className="flex-1 overflow-y-auto p-6 md:p-8 relative bg-[#09090b]">
-              {proposalData ? (
-                <div id="proposal-output-render" className="max-w-[780px] mx-auto min-h-full doc-prose relative z-10 w-full">
-                  {/* During generation: raw div driven by rAF — zero React re-renders */}
-                  <div 
-                    ref={streamDomRef}
-                    className={`focus:outline-none w-full max-w-none text-zinc-300 min-h-[420px] ${generating ? "streaming-cursor block" : "hidden"}`}
-                  />
-                  {/* After generation: Tiptap takes over with memoized HTML */}
-                  {!generating && (
-                    <TiptapEditor 
-                      content={renderedHtml} 
-                      onChange={(html, text) => {
-                        setEditedContentHtml(html);
-                        setEditedContentText(text);
-                      }}
-                    />
-                  )}
-                </div>
               ) : (
-                <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
-                  {generating ? (
-                    <div className="space-y-4 w-full max-w-md mx-auto px-4">
-                      <div className="h-5 w-2/3 shimmer-line rounded mx-auto" />
-                      <div className="space-y-2 mt-6">
-                        <div className="h-3 w-full shimmer-line rounded" />
-                        <div className="h-3 w-5/6 shimmer-line rounded mx-auto" />
-                        <div className="h-3 w-4/5 shimmer-line rounded mx-auto" />
-                      </div>
-                      <div className="mt-8 flex items-center justify-center gap-2 text-zinc-400 font-mono text-xs">
-                        <Loader2 size={14} className="animate-spin text-white" />
-                        <span>Synthesizing Document Content... ({genElapsed}s)</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center max-w-xs text-center">
-                      <div className="w-10 h-10 rounded-md bg-[#121215] border border-[#27272a] flex items-center justify-center mb-3 text-zinc-500">
-                        <FileCheck size={18} />
-                      </div>
-                      <h4 className="text-sm font-semibold text-white mb-1">
-                        Document Studio Empty
-                      </h4>
-                      <p className="text-zinc-500 text-xs leading-relaxed">
-                        Configure strategic parameters or drop an RFP document on the left to synthesize an executive proposal.
-                      </p>
-                    </div>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleGenerate()}
+                  disabled={!session}
+                  className="focus-ring inline-flex w-full items-center justify-center gap-2 rounded-md bg-white px-4 py-3 text-[12px] font-semibold text-zinc-950 transition-colors hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Sparkles size={14} />
+                  {hasDocument ? "Regenerate proposal" : "Generate proposal"}
+                  <kbd className="ml-1 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] font-medium opacity-70">
+                    ⌘↵
+                  </kbd>
+                </button>
+              )}
+              {!session && (
+                <p className="mt-2 text-center text-[11px] text-zinc-500">
+                  Sign in to generate and export.
+                </p>
               )}
             </div>
           </div>
+
+          {stages.length > 0 && (
+            <AgentTimeline stages={stages} elapsed={elapsed} running={generating} />
+          )}
+
+          <ReviewPanel review={review} warnings={warnings} />
         </div>
 
+        {/* ── Right: canvas ────────────────────────────────────────────── */}
+        <div className="xl:col-span-7 xl:sticky xl:top-4">
+          <div className="proposal-canvas-card flex h-[min(calc(100dvh-7rem),1100px)] min-h-[540px] flex-col">
+            {/* Canvas toolbar */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#27272a] bg-[#101014] px-5 py-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="text-[12px] font-semibold text-white">Document</span>
+                {hasDocument ? (
+                  <span className="truncate font-mono text-[11px] text-zinc-500">
+                    {words.toLocaleString()} words · ~{pages} page{pages === 1 ? "" : "s"}
+                    {outline.length ? ` · ${outline.length} sections` : ""}
+                  </span>
+                ) : (
+                  <span className="rounded border border-zinc-700/50 bg-zinc-800/60 px-2 py-0.5 font-mono text-[10px] tracking-wider text-zinc-400 uppercase">
+                    Empty
+                  </span>
+                )}
+                {proposalId && (
+                  <span
+                    className="inline-flex items-center gap-1 text-[11px] text-emerald-400/90"
+                    title={`Saved as ${proposalId}`}
+                  >
+                    <Check size={11} /> Saved
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!hasDocument}
+                  onClick={() => {
+                    navigator.clipboard.writeText(markdown);
+                    toast.success("Markdown copied");
+                  }}
+                  className="focus-ring rounded-md border border-transparent p-1.5 text-zinc-400 transition-colors hover:border-[#27272a] hover:bg-[#18181b] hover:text-white disabled:opacity-30"
+                  title="Copy as Markdown"
+                  aria-label="Copy as Markdown"
+                >
+                  <Copy size={14} />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={docxDisabled}
+                  onClick={() => void runExport("docx")}
+                  title={
+                    health?.export_docx === false
+                      ? "python-docx is not installed on the API."
+                      : "Export a Word document"
+                  }
+                  className="focus-ring inline-flex items-center gap-1.5 rounded-md border border-[#27272a] bg-[#18181b] px-3 py-1.5 text-[12px] font-medium text-zinc-200 transition-colors hover:bg-[#222226] disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {exporting === "docx" ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  DOCX
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pdfDisabled}
+                  onClick={() => void runExport("pdf")}
+                  title={
+                    health?.export_pdf === false
+                      ? "WeasyPrint is not installed on the API."
+                      : "Export a print-ready PDF"
+                  }
+                  className="focus-ring inline-flex items-center gap-1.5 rounded-md bg-white px-3 py-1.5 text-[12px] font-semibold text-zinc-950 transition-colors hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {exporting === "pdf" ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  PDF
+                </button>
+              </div>
+            </div>
+
+            {/* Canvas body */}
+            <div className="flex min-h-0 flex-1">
+              {hasDocument && outline.length > 1 && (
+                <aside className="hidden w-52 shrink-0 border-r border-[#27272a] bg-[#0c0c0f] py-3 lg:block">
+                  <OutlineRail
+                    entries={outline}
+                    activeIndex={activeHeading}
+                    onSelect={scrollToHeading}
+                  />
+                </aside>
+              )}
+
+              <div
+                ref={scrollRef}
+                className="relative min-w-0 flex-1 overflow-y-auto bg-[#09090b] px-6 py-6 md:px-8"
+              >
+                {generating && !hasDocument ? (
+                  <div className="mx-auto w-full max-w-[780px]">
+                    <div
+                      ref={previewRef}
+                      className="doc-prose streaming-cursor w-full max-w-none"
+                      aria-live="polite"
+                      aria-busy
+                    />
+                    {!hasDraftText && (
+                      <div className="space-y-3 pt-2">
+                        <div className="shimmer-line h-4 w-2/5 rounded" />
+                        <div className="shimmer-line h-3 w-full rounded" />
+                        <div className="shimmer-line h-3 w-11/12 rounded" />
+                        <div className="shimmer-line h-3 w-4/5 rounded" />
+                      </div>
+                    )}
+                  </div>
+                ) : hasDocument ? (
+                  <div className="mx-auto w-full max-w-[820px]">
+                    <TiptapEditor
+                      markdown={markdown}
+                      onChange={setMarkdown}
+                      onRefine={handleRefine}
+                      editable={!generating}
+                    />
+                  </div>
+                ) : (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+                    <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg border border-[#27272a] bg-[#121215] text-zinc-500">
+                      <FileCheck size={18} />
+                    </div>
+                    <h2 className="mb-1.5 text-[13px] font-semibold text-white">
+                      Nothing drafted yet
+                    </h2>
+                    <p className="max-w-xs text-[12px] leading-5 text-zinc-500">
+                      Fill in the client and the RFP title, then generate. You can edit every
+                      word here before exporting.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

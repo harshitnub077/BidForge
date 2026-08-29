@@ -23,7 +23,8 @@ from core.config import settings
 from groq import Groq
 
 GENERATION_MODEL = "openai/gpt-oss-120b"
-EMBEDDING_MODEL = "text-embedding-004"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
+EMBEDDING_MODEL = "gemini-embedding-2"
 EMBEDDING_DIMS = 768
 MAX_EMBED_CHARS = 8_000
 
@@ -74,7 +75,12 @@ class AILayer:
             return []
 
         try:
-            response = client.models.embed_content(model=EMBEDDING_MODEL, contents=payload)
+            from google.genai import types
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL, 
+                contents=payload,
+                config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMS)
+            )
             vectors = [list(e.values) for e in (response.embeddings or [])]
         except Exception as exc:
             if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
@@ -101,33 +107,36 @@ class AILayer:
         if not self.client:
             return f"[Mock Output] No GROQ_API_KEY set. Org: {org_id}"
 
+        models_to_try = [GENERATION_MODEL, FALLBACK_MODEL]
         last_error = ""
-        for attempt in range(3):
-            try:
-                response = self.client.chat.completions.create(
-                    model=GENERATION_MODEL,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": system
-                            or "You are BidForge, an expert B2B proposal writer. Be specific and never invent facts.",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.7,
-                    max_tokens=2048,
-                )
-                return response.choices[0].message.content or ""
-            except Exception as exc:
-                last_error = str(exc)
-                # Quota exhaustion will not clear in five seconds; sleeping here is
-                # what used to hang the request until the client timed out.
-                if "429" in last_error or "RESOURCE_EXHAUSTED" in last_error:
-                    return "Error: the AI provider's rate limit is exhausted. Try again shortly."
-                if "503" in last_error and attempt < 2:
-                    time.sleep(2**attempt)
-                    continue
-                break
+
+        for current_model in models_to_try:
+            for attempt in range(2):
+                try:
+                    response = self.client.chat.completions.create(
+                        model=current_model,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": system
+                                or "You are BidForge, an expert B2B proposal writer. Be specific and never invent facts.",
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.7,
+                        max_tokens=2048,
+                    )
+                    return response.choices[0].message.content or ""
+                except Exception as exc:
+                    last_error = str(exc)
+                    if "429" in last_error or "RESOURCE_EXHAUSTED" in last_error or "rate_limit" in last_error.lower():
+                        # Failover immediately to lighter fallback model
+                        break
+                    if "503" in last_error and attempt < 1:
+                        time.sleep(1)
+                        continue
+                    break
+
         return f"Error during AI generation: {last_error}"
 
     # ── Structured extraction ────────────────────────────────────────────────

@@ -520,3 +520,231 @@ html, body {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+
+/* ═══════════════════════════════════════════
+   INTERACTION AFFORDANCES
+   ═══════════════════════════════════════════ */
+
+/* Keyboard focus that is actually visible. Every interactive element in the
+   studio carries this; mouse users never see it. */
+@utility focus-ring {
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid #10b981;
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+}
+
+@utility premium-input-error {
+  border-color: rgba(245, 158, 11, 0.55);
+
+  &:focus {
+    border-color: rgba(245, 158, 11, 0.7);
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.6), inset 0 2px 4px 0 rgba(0, 0, 0, 0.1);
+  }
+}
+
+/* Upload progress. The previous bar animated 0→100% over a fixed ten seconds,
+   which meant it sat full and lying for anything slower than that. */
+.indeterminate-bar {
+  animation: indeterminate 1.15s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+@keyframes indeterminate {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+/* ═══════════════════════════════════════════
+   DOCUMENT PROSE — additions
+   ═══════════════════════════════════════════ */
+
+/* A gradient-clipped heading with a transparent fill disappears entirely if the
+   background paint is dropped — which is what happens on selection, and in any
+   copy of the node. A solid heading is also simply easier to read. */
+.doc-prose h1 {
+  background: none;
+  -webkit-text-fill-color: currentColor;
+  color: #ffffff;
+}
+
+.doc-prose h4 {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #d4d4d8;
+  margin-top: 18px;
+  margin-bottom: 6px;
+  letter-spacing: 0.01em;
+}
+
+.doc-prose h5,
+.doc-prose h6 {
+  font-size: 12px;
+  font-weight: 600;
+  color: #a1a1aa;
+  margin-top: 14px;
+  margin-bottom: 4px;
+}
+
+.doc-prose a {
+  color: #6ee7b7;
+  text-decoration: underline;
+  text-decoration-color: rgba(110, 231, 183, 0.4);
+  text-underline-offset: 2px;
+}
+
+.doc-prose a:hover {
+  text-decoration-color: #6ee7b7;
+}
+
+.doc-prose code {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #e4e4e7;
+}
+
+.doc-prose pre {
+  margin: 18px 0;
+  padding: 14px 16px;
+  background: #0d0d10;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+
+.doc-prose pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: #c4c4cc;
+}
+
+.doc-prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  margin: 18px 0;
+}
+
+/* Nested lists: reset the flex gap so a sub-list hugs its parent item. */
+.doc-prose li > ul,
+.doc-prose li > ol {
+  margin-top: 7px;
+  margin-bottom: 0;
+}
+
+/* ── Callout variants ──
+   Every blockquote used to be emerald, so a warning and a tip looked identical. */
+.doc-prose blockquote[data-callout="warning"],
+.doc-prose blockquote[data-callout="caution"] {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.07) 0%, rgba(245, 158, 11, 0.02) 100%);
+  border-color: rgba(245, 158, 11, 0.22);
+  border-left-color: #f59e0b;
+}
+
+.doc-prose blockquote[data-callout="warning"]::before,
+.doc-prose blockquote[data-callout="caution"]::before {
+  background: linear-gradient(90deg, #f59e0b, transparent);
+}
+
+.doc-prose blockquote[data-callout="warning"] p,
+.doc-prose blockquote[data-callout="caution"] p {
+  color: #fcd34d;
+}
+
+.doc-prose blockquote[data-callout="warning"] strong,
+.doc-prose blockquote[data-callout="caution"] strong {
+  color: #fde68a;
+}
+
+.doc-prose blockquote[data-callout="note"] {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.01) 100%);
+  border-color: rgba(255, 255, 255, 0.12);
+  border-left-color: #a1a1aa;
+}
+
+.doc-prose blockquote[data-callout="note"]::before {
+  background: linear-gradient(90deg, #a1a1aa, transparent);
+}
+
+.doc-prose blockquote[data-callout="note"] p {
+  color: #d4d4d8;
+}
+
+.doc-prose blockquote[data-callout="note"] strong {
+  color: #ffffff;
+}
+
+/* ── Tables ──
+   A six-column pricing schedule is wider than the canvas on a laptop. Scrolling
+   the table beats reflowing the page. */
+.doc-prose .table-scroll {
+  overflow-x: auto;
+  margin: 20px 0;
+  border-radius: 10px;
+}
+
+.doc-prose .table-scroll > table {
+  margin: 0;
+  min-width: 32rem;
+}
+
+.doc-prose table p {
+  margin-bottom: 0;
+  color: inherit;
+  line-height: 1.6;
+}
+
+/* Total / summary rows: the pricing renderer bolds the whole row. */
+.doc-prose tbody tr:last-child td strong {
+  color: #ffffff;
+}
+
+/* ── ProseMirror chrome ── */
+.doc-prose .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(16, 185, 129, 0.16);
+  pointer-events: none;
+}
+
+.doc-prose th,
+.doc-prose td {
+  position: relative;
+}
+
+.ProseMirror-gapcursor::after {
+  border-top-color: #10b981;
+}
+
+.doc-prose .ProseMirror-selectednode {
+  outline: 2px solid rgba(16, 185, 129, 0.6);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+/* ── Motion ── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animated-grid-bg {
+    animation: none;
+  }
+}

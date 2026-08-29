@@ -34,6 +34,7 @@ from groq import AsyncGroq
 from core.config import settings
 
 MODEL = "openai/gpt-oss-120b"
+FALLBACK_MODEL = "openai/gpt-oss-20b"
 MAX_CONTEXT_CHARS = 12_000
 
 
@@ -64,13 +65,7 @@ _INJECTION_RE = re.compile("|".join(_INJECTION_PATTERNS), re.IGNORECASE)
 
 
 def sanitize_rfp_input(raw_text: str) -> str:
-    """Neutralise prompt-injection and markup without mangling the document.
-
-    The previous implementation stripped every `<...>` run, which quietly ate
-    real requirement text like "latency < 15ms" and "<redacted>", and raised a
-    400 on any document that merely mentioned a system prompt. Both were worse
-    than the attack they defended against.
-    """
+    """Neutralise prompt-injection and markup without mangling the document."""
     if not raw_text:
         return ""
 
@@ -121,31 +116,38 @@ async def get_llm_response(
     json_mode: bool = False,
 ) -> str:
     client = get_llm_client()
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
+    models_to_try = [model]
+    if model != FALLBACK_MODEL:
+        models_to_try.append(FALLBACK_MODEL)
 
-    for attempt in range(max_retries):
-        try:
-            response = await client.chat.completions.create(**kwargs)
-            return response.choices[0].message.content or ""
-        except Exception as exc:
-            # Quota exhaustion is not transient. Retrying with a sleep is what
-            # used to hang the request until the client gave up.
-            if _is_quota(exc):
-                raise
-            if _is_transient(exc) and attempt < max_retries - 1:
-                await asyncio.sleep(2**attempt)
-                continue
-            raise
+    for current_model in models_to_try:
+        kwargs: dict[str, Any] = {
+            "model": current_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+
+        for attempt in range(max_retries):
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                return response.choices[0].message.content or ""
+            except Exception as exc:
+                if _is_quota(exc):
+                    print(f"Rate limit on {current_model}. Attempting failover...")
+                    break
+                if _is_transient(exc) and attempt < max_retries - 1:
+                    await asyncio.sleep(2**attempt)
+                    continue
+                if current_model == models_to_try[-1]:
+                    raise
+
+    return ""
 
 
 async def get_llm_response_stream(
@@ -158,30 +160,37 @@ async def get_llm_response_stream(
     max_tokens: int = 6144,
 ) -> AsyncIterator[str]:
     client = get_llm_client()
-    for attempt in range(max_retries):
-        try:
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=True,
-            )
-            async for chunk in stream:
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    yield delta
-            return
-        except Exception as exc:
-            if _is_quota(exc):
-                raise
-            if _is_transient(exc) and attempt < max_retries - 1:
-                await asyncio.sleep(2**attempt)
-                continue
-            raise
+    models_to_try = [model]
+    if model != FALLBACK_MODEL:
+        models_to_try.append(FALLBACK_MODEL)
+
+    for current_model in models_to_try:
+        for attempt in range(max_retries):
+            try:
+                stream = await client.chat.completions.create(
+                    model=current_model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=True,
+                )
+                async for chunk in stream:
+                    delta = chunk.choices[0].delta.content
+                    if delta:
+                        yield delta
+                return
+            except Exception as exc:
+                if _is_quota(exc):
+                    print(f"Rate limit on stream {current_model}. Failing over to {FALLBACK_MODEL}...")
+                    break
+                if _is_transient(exc) and attempt < max_retries - 1:
+                    await asyncio.sleep(2**attempt)
+                    continue
+                if current_model == models_to_try[-1]:
+                    raise
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -380,6 +389,22 @@ def _loose_json(raw: str) -> Optional[dict]:
         except json.JSONDecodeError:
             return None
     return None
+
+
+def strip_code_fence(raw: str) -> str:
+    """Unwrap a whole-response code fence.
+
+    Models wrap prose they were asked to return verbatim in ``` more often than
+    not. Only a fence that opens on the first line and closes on the last is
+    removed, so a fence that is genuinely part of the content survives.
+    """
+    text = (raw or "").strip()
+    if not text.startswith("```"):
+        return text
+    lines = text.splitlines()
+    if len(lines) < 2 or not lines[-1].strip().startswith("```"):
+        return text
+    return "\n".join(lines[1:-1]).strip()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
