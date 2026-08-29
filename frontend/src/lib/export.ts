@@ -317,10 +317,40 @@ export function exportPdf(
   return requestExport("pdf", markdown, meta, token);
 }
 
-export function exportDocx(
+export async function exportDocx(
   markdown: string,
   meta: ExportMeta,
   token: string | null,
 ): Promise<ExportResult> {
-  return requestExport("docx", markdown, meta, token);
+  try {
+    const { markdownToHtml } = await import("./markdown");
+    const htmlContent = markdownToHtml(markdown);
+    const filename = `${(meta.clientName || "Executive").replace(/[^\w -]/g, "")}_Proposal.docx`;
+
+    const response = await fetch("/api/docx", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        htmlContent,
+        orgId: meta.orgName || "Enterprise",
+      }),
+    });
+
+    if (!response.ok) {
+      return await requestExport("docx", markdown, meta, token);
+    }
+
+    const blob = await response.blob();
+    saveBlob(blob, filename);
+
+    return {
+      filename,
+      bytes: blob.size,
+      diagramsEmbedded: 0,
+      diagramsTotal: 0,
+      sections: 0,
+    };
+  } catch {
+    return await requestExport("docx", markdown, meta, token);
+  }
 }
