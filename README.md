@@ -4,7 +4,6 @@
 
 BidForge is an enterprise proposal synthesis platform designed for technical bid managers, capture teams, and commercial leads. It ingests complex Requests for Proposals (RFPs), parses technical constraints, and constructs complete, submission-grade bid documents containing strategic narrative, compliance matrices, delivery roadmaps, commercials, and architectural diagrams.
 
-Export workflows generate publication-ready PDF documents and editable Microsoft Word (DOCX) files.
 
 ---
 
